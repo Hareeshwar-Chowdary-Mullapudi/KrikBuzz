@@ -1,48 +1,40 @@
-import http from "node:http";
-import { spawnSync } from "node:child_process";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import Redis from "ioredis";
-import { config } from "./config.js";
-import { createApp } from "./app.js";
-import { prisma } from "./db.js";
-import { seed } from "../prisma/seed.js";
-import { createWsHub, attachRedis } from "./ws/hub.js";
-import { startSimulator } from "./services/engine.js";
-import { ensureLocalPostgres } from "./ensureDb.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const http = require('http');
+const env = require('./config/env');
+const { createApp } = require('./app');
+const { createHub } = require('./ws/hub');
+const simulator = require('./services/simulator.service');
 
 async function main() {
-  await ensureLocalPostgres();
-  spawnSync("npx", ["prisma", "db", "push", "--skip-generate"], {
-    cwd: path.join(__dirname, ".."),
-    stdio: "inherit",
-    shell: true,
-    env: process.env,
-  });
-  await seed();
-
   const app = createApp();
-  const server = http.createServer(app);
-  createWsHub(server);
+  const hub = createHub();
+  app.set('hub', hub);
 
-  if (config.redisUrl) {
-    const pub = new Redis(config.redisUrl);
-    const sub = new Redis(config.redisUrl);
-    attachRedis(pub, sub);
-    console.log("Redis pub/sub enabled");
+  const server = http.createServer(app);
+  hub.attach(server);
+
+  server.listen(env.port, () => {
+    console.log(`[server] KrikBuzz API listening on http://localhost:${env.port}`);
+    console.log(`[server] WebSocket hub on ws://localhost:${env.port}/ws?matchId=<id>&since=<seq>`);
+  });
+
+  if (env.simulatorEnabled) {
+    // Don't crash the API if the DB isn't reachable yet — retry shortly.
+    try {
+      await simulator.start(hub);
+    } catch (err) {
+      console.error('[simulator] start failed (is the DB migrated?):', err.message);
+    }
   }
 
-  startSimulator();
-
-  server.listen(config.port, () => {
-    console.log(`Krikbuzz API listening on http://localhost:${config.port}`);
-  });
+  const shutdown = () => {
+    simulator.stop();
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
-main().catch(async (error) => {
-  console.error(error);
-  await prisma.$disconnect();
+main().catch((err) => {
+  console.error('[server] fatal:', err);
   process.exit(1);
 });

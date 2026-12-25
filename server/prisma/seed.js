@@ -1,56 +1,36 @@
-import bcrypt from "bcryptjs";
-import { prisma } from "../src/db.js";
-import { config } from "../src/config.js";
+const bcrypt = require('bcryptjs');
+const prisma = require('../src/config/prisma');
 
-async function upsertUser({ email, password, name, role }) {
-  const passwordHash = await bcrypt.hash(password, 10);
-  await prisma.user.upsert({
-    where: { email },
-    update: { name, role, passwordHash },
-    create: { email, passwordHash, name, role },
-  });
-}
-
-export async function seed() {
-  await upsertUser({
-    email: config.adminEmail,
-    password: config.adminPassword,
-    name: "Match Admin",
-    role: "admin",
-  });
-  await upsertUser({
-    email: config.fanEmail,
-    password: config.fanPassword,
-    name: "Demo Fan",
-    role: "fan",
-  });
+/**
+ * Seeds the always-live demo match and an admin user.
+ * Run with: npm run prisma:seed
+ */
+async function main() {
   await prisma.match.upsert({
-    where: { id: "demo" },
+    where: { id: 'demo' },
     update: {},
-    create: {
-      id: "demo",
-      title: "India vs Australia",
-      teamA: "India",
-      teamB: "Australia",
-      battingTeam: "India",
-      bowlingTeam: "Australia",
-      status: "live",
-      cycle: 1,
-      currentInnings: 1,
-    },
+    create: { id: 'demo', teamA: 'India', teamB: 'Australia', status: 'live' },
   });
+  console.log('Seeded match: demo (India vs Australia)');
+
+  const adminEmail = 'admin@krikbuzz.local';
+  const existing = await prisma.user.findUnique({ where: { email: adminEmail } });
+  if (!existing) {
+    await prisma.user.create({
+      data: {
+        email: adminEmail,
+        name: 'Admin',
+        role: 'ADMIN',
+        password: await bcrypt.hash('admin123', 10),
+      },
+    });
+    console.log('Seeded admin user: admin@krikbuzz.local / admin123');
+  }
 }
 
-if (import.meta.url === `file://${process.argv[1].replace(/\\/g, "/")}` || process.argv[1]?.endsWith("seed.js")) {
-  seed()
-    .then(() => {
-      console.log("Seeded admin, fan, and demo match");
-    })
-    .catch((error) => {
-      console.error(error);
-      process.exit(1);
-    })
-    .finally(async () => {
-      await prisma.$disconnect();
-    });
-}
+main()
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  })
+  .finally(() => prisma.$disconnect());

@@ -1,0 +1,94 @@
+const prisma = require('../config/prisma');
+const ballService = require('./ball.service');
+
+/**
+ * Predictions (M4): fans pick a runs bucket for the next over before it
+ * begins. One per fan per over, locked once the over starts.
+ * Scoring: 10 pts exact bucket, 3 pts adjacent.
+ */
+
+const BUCKETS = ['0-5', '6-10', '11+'];
+
+function bucketForRuns(runs) {
+  if (runs <= 5) return '0-5';
+  if (runs <= 10) return '6-10';
+  return '11+';
+}
+
+function pointsFor(predicted, actual) {
+  const diff = Math.abs(BUCKETS.indexOf(predicted) - BUCKETS.indexOf(actual));
+  return diff === 0 ? 10 : diff === 1 ? 3 : 0;
+}
+
+async function createPrediction(user, matchId, { innings, over, bucket }) {
+  if (!BUCKETS.includes(bucket)) {
+    throw Object.assign(new Error(`bucket must be one of: ${BUCKETS.join(', ')}`), { status: 400 });
+  }
+  if (!Number.isInteger(innings) || !Number.isInteger(over) || innings < 1 || over < 1) {
+    throw Object.assign(new Error('innings and over must be positive integers'), { status: 400 });
+  }
+
+  // Lock check: the over must not have started yet.
+  const latest = await ballService.getLatestBall(matchId);
+  if (latest && (latest.innings > innings || (latest.innings === innings && latest.over >= over))) {
+    throw Object.assign(new Error('Predictions are locked — that over has already started'), {
+      status: 409,
+    });
+  }
+
+  try {
+    return await prisma.prediction.create({
+      data: { userId: user.id, matchId, innings, over, bucket },
+    });
+  } catch (err) {
+    if (err.code === 'P2002') {
+      throw Object.assign(new Error('You already predicted this over'), { status: 409 });
+    }
+    throw err;
+  }
+}
+
+/** Called when an over completes to settle its predictions. */
+async function settleOver(matchId, innings, over) {
+  const balls = await prisma.ball.findMany({ where: { matchId, innings, over } });
+  const runs = balls.reduce((sum, b) => sum + b.runs + b.extras, 0);
+  const actual = bucketForRuns(runs);
+
+  const predictions = await prisma.prediction.findMany({ where: { matchId, innings, over } });
+  await Promise.all(
+    predictions.map((p) =>
+      prisma.prediction.update({
+        where: { id: p.id },
+        data: { points: pointsFor(p.bucket, actual) },
+      })
+    )
+  );
+  return { actual, runs, settled: predictions.length };
+}
+
+async function getLeaderboard(matchId) {
+  const grouped = await prisma.prediction.groupBy({
+    by: ['userId'],
+    where: { matchId, points: { not: null } },
+    _sum: { points: true },
+    _count: { id: true },
+    orderBy: { _sum: { points: 'desc' } },
+    take: 50,
+  });
+
+  const users = await prisma.user.findMany({
+    where: { id: { in: grouped.map((g) => g.userId) } },
+    select: { id: true, name: true },
+  });
+  const nameById = Object.fromEntries(users.map((u) => [u.id, u.name]));
+
+  return grouped.map((g, i) => ({
+    rank: i + 1,
+    userId: g.userId,
+    name: nameById[g.userId] ?? 'Unknown fan',
+    points: g._sum.points ?? 0,
+    predictions: g._count.id,
+  }));
+}
+
+module.exports = { createPrediction, settleOver, getLeaderboard, bucketForRuns, pointsFor };

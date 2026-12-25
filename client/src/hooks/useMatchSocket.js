@@ -1,45 +1,43 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from 'react'
+import { createMatchSocket } from '../services/socket'
 
-export default function useMatchSocket(matchId, { onBall, onEvent }) {
-  const [status, setStatus] = useState("connecting");
-  const lastSeq = useRef(Number(sessionStorage.getItem(`seq:${matchId}`) || 0));
-  const handlers = useRef({ onBall, onEvent });
-  handlers.current = { onBall, onEvent };
+/**
+ * Streams balls + chat for a match over the WS hub.
+ * Returns { status, balls, chat } where status is 'connecting' | 'live' | 'reconnecting'.
+ * Replayed balls arrive first (in order) and are merged by seq, so the
+ * feed is gap-free even across reconnects.
+ */
+export function useMatchSocket(matchId) {
+  const [status, setStatus] = useState('connecting')
+  const [balls, setBalls] = useState([])
+  const [chat, setChat] = useState([])
+  const seenSeqs = useRef(new Set())
 
   useEffect(() => {
-    let closed = false;
-    let socket;
-    let retry;
+    seenSeqs.current = new Set()
+    setBalls([])
+    setChat([])
+    setStatus('connecting')
 
-    function connect() {
-      if (closed) return;
-      const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-      socket = new WebSocket(`${protocol}://${window.location.host}/ws?matchId=${matchId}&since=${lastSeq.current}`);
-      setStatus("connecting");
-      socket.addEventListener("open", () => setStatus("live"));
-      socket.addEventListener("message", (event) => {
-        const payload = JSON.parse(event.data);
-        if (payload.type === "ball") {
-          lastSeq.current = Math.max(lastSeq.current, payload.seq);
-          sessionStorage.setItem(`seq:${matchId}`, String(lastSeq.current));
-          handlers.current.onBall?.(payload);
+    const socket = createMatchSocket({
+      matchId,
+      onStatus: setStatus,
+      onMessage: (msg) => {
+        if (msg.type === 'ball' && !seenSeqs.current.has(msg.seq)) {
+          seenSeqs.current.add(msg.seq)
+          setBalls((prev) => {
+            const next = [...prev, msg.ball]
+            next.sort((a, b) => a.seq - b.seq)
+            return next
+          })
+        } else if (msg.type === 'chat') {
+          setChat((prev) => [...prev.slice(-99), msg.message])
         }
-        handlers.current.onEvent?.(payload);
-      });
-      socket.addEventListener("close", () => {
-        setStatus("reconnecting");
-        retry = window.setTimeout(connect, 1200);
-      });
-      socket.addEventListener("error", () => socket.close());
-    }
+      },
+    })
 
-    connect();
-    return () => {
-      closed = true;
-      window.clearTimeout(retry);
-      socket?.close();
-    };
-  }, [matchId]);
+    return () => socket.close()
+  }, [matchId])
 
-  return { status, lastSeq };
+  return { status, balls, chat }
 }

@@ -1,26 +1,21 @@
-import express from "express";
-import cors from "cors";
-import { config } from "./config.js";
-import authRoutes from "./routes/auth.js";
-import matchRoutes from "./routes/matches.js";
+const express = require('express');
+const cors = require('cors');
+const env = require('./config/env');
+const routes = require('./routes');
+const { notFound, errorHandler } = require('./middleware/errorHandler');
 
-export function createApp() {
+function createApp() {
   const app = express();
-  app.use(cors({ origin: config.clientOrigin, credentials: true }));
+
+  app.use(cors({ origin: env.clientOrigin, credentials: true }));
   app.use(express.json());
 
-  app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok" });
-  });
+  app.use('/api', routes);
 
-  app.use("/api/auth", authRoutes);
-  app.use("/api/matches", matchRoutes);
-
-  app.use((error, _req, res, _next) => {
-    const status = error.status || 500;
-    if (status >= 500) console.error(error);
-    res.status(status).json({ error: error.message || "Server error" });
-  });
+  app.use(notFound);
+  app.use(errorHandler);
 
   return app;
 }
+
+module.exports = { createApp };

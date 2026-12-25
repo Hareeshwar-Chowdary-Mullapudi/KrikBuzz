@@ -1,102 +1,124 @@
-import { WebSocketServer } from "ws";
-import { getMatchBalls, getMatchOrThrow, getScoreboard } from "../services/matchState.js";
-import { serializeBall } from "../lib/serialize.js";
-import { computeScoreboard } from "../lib/cricket.js";
-import { prisma } from "../db.js";
+const { WebSocketServer } = require('ws');
+const ballService = require('../services/ball.service');
 
-const rooms = new Map();
-let redisPub = null;
-let redisSub = null;
+/**
+ * WebSocket hub — fans out every ball to every connected fan of a match (M3).
+ *
+ * Contract: ws://host/ws?matchId=<id>&since=<seq>
+ *  - On connect, the server replays every stored ball with seq > `since`
+ *    (in order) before any live ball is forwarded, so reconnecting fans
+ *    never miss a delivery.
+ *  - Live messages are JSON: { "type": "ball", "seq": <int>, "ball": {...} }
+ *
+ * Rooms are per-match. G1 (Redis pub/sub across instances) will slot in
+ * behind broadcastBall() later without changing the client contract.
+ */
 
-function roomSet(matchId) {
-  if (!rooms.has(matchId)) rooms.set(matchId, new Set());
-  return rooms.get(matchId);
-}
+function createHub() {
+  const wss = new WebSocketServer({ noServer: true });
 
-export function attachRedis(pub, sub) {
-  redisPub = pub;
-  redisSub = sub;
-  if (!redisSub) return;
-  redisSub.psubscribe("krikbuzz:match:*");
-  redisSub.on("pmessage", (_pattern, channel, message) => {
-    const matchId = channel.split(":").pop();
-    fanoutLocal(matchId, message, true);
-  });
-}
+  /** matchId -> Set<ws> */
+  const rooms = new Map();
 
-function fanoutLocal(matchId, message, fromRedis = false) {
-  const sockets = rooms.get(matchId);
-  if (sockets) {
-    for (const socket of sockets) {
-      if (socket.replaying) {
-        socket.pending.push(message);
-        continue;
-      }
-      if (socket.readyState === 1) socket.send(message);
+  function join(matchId, ws) {
+    if (!rooms.has(matchId)) rooms.set(matchId, new Set());
+    rooms.get(matchId).add(ws);
+  }
+
+  function leave(matchId, ws) {
+    const room = rooms.get(matchId);
+    if (!room) return;
+    room.delete(ws);
+    if (room.size === 0) rooms.delete(matchId);
+  }
+
+  function send(ws, message) {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(message));
     }
   }
-  if (!fromRedis && redisPub) {
-    redisPub.publish(`krikbuzz:match:${matchId}`, message);
+
+  /** Fan out a stored ball to everyone watching the match. */
+  function broadcastBall(matchId, ball) {
+    const room = rooms.get(matchId);
+    if (!room) return;
+    const payload = JSON.stringify({ type: 'ball', seq: ball.seq, ball });
+    for (const ws of room) {
+      if (ws.readyState === ws.OPEN) ws.send(payload);
+    }
   }
-}
 
-export function broadcast(matchId, payload) {
-  fanoutLocal(matchId, JSON.stringify(payload));
-}
+  /** Fan out a chat message to everyone watching the match. */
+  function broadcastChat(matchId, message) {
+    const room = rooms.get(matchId);
+    if (!room) return;
+    const payload = JSON.stringify({ type: 'chat', message });
+    for (const ws of room) {
+      if (ws.readyState === ws.OPEN) ws.send(payload);
+    }
+  }
 
-export function createWsHub(server) {
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  async function handleConnection(ws, matchId, since) {
+    join(matchId, ws);
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
 
-  wss.on("connection", async (socket, request) => {
-    socket.pending = [];
-    socket.replaying = true;
+    // Replay missed balls in order before live ones arrive (M3).
     try {
-      const url = new URL(request.url, "http://localhost");
-      const matchId = url.searchParams.get("matchId");
-      const since = Number(url.searchParams.get("since") || 0);
-      if (!matchId) {
-        socket.close(1008, "matchId required");
+      const missed = await ballService.getBallsSince(matchId, since);
+      for (const ball of missed) {
+        send(ws, { type: 'ball', seq: ball.seq, ball, replayed: true });
+      }
+      send(ws, { type: 'caught_up', matchId });
+    } catch (err) {
+      console.error('[ws] replay failed:', err.message);
+      send(ws, { type: 'error', error: 'Failed to replay missed balls' });
+    }
+
+    ws.on('close', () => leave(matchId, ws));
+    ws.on('error', () => leave(matchId, ws));
+  }
+
+  /** Attach to an existing HTTP server, only upgrading /ws requests. */
+  function attach(server) {
+    server.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url, 'http://localhost');
+      if (url.pathname !== '/ws') {
+        socket.destroy();
         return;
       }
-
-      roomSet(matchId).add(socket);
-      socket.on("close", () => roomSet(matchId).delete(socket));
-      socket.on("error", () => roomSet(matchId).delete(socket));
-
-      const match = await getMatchOrThrow(matchId);
-      const missed = await getMatchBalls(matchId, { since });
-      const { scoreboard } = await getScoreboard(matchId);
-
-      socket.send(JSON.stringify({ type: "hello", matchId, since, scoreboard }));
-
-      const cycleBalls = await prisma.ball.findMany({
-        where: { matchId, cycle: match.cycle },
-        orderBy: { seq: "asc" },
+      const matchId = url.searchParams.get('matchId');
+      const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
+      if (!matchId) {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        handleConnection(ws, matchId, since);
       });
+    });
 
-      let lastSeq = since;
-      for (const ball of missed) {
-        const upTo = cycleBalls.filter((item) => item.seq <= ball.seq);
-        const board = computeScoreboard(upTo, { ...match, currentInnings: ball.innings });
-        socket.send(JSON.stringify(serializeBall(ball, board)));
-        lastSeq = ball.seq;
-      }
+    // Heartbeat: drop dead connections so rooms don't leak.
+    const heartbeat = setInterval(() => {
+      wss.clients.forEach((ws) => {
+        if (ws.isAlive === false) return ws.terminate();
+        ws.isAlive = false;
+        ws.ping();
+      });
+    }, 30000);
+    wss.on('close', () => clearInterval(heartbeat));
+  }
 
-      socket.replaying = false;
-      for (const message of socket.pending) {
-        try {
-          const parsed = JSON.parse(message);
-          if (parsed.type === "ball" && parsed.seq <= lastSeq) continue;
-        } catch {
-          // Forward non-JSON payloads as-is.
-        }
-        if (socket.readyState === 1) socket.send(message);
-      }
-      socket.pending = [];
-    } catch (error) {
-      socket.close(1011, error.message || "Unable to join match");
-    }
-  });
+  function stats() {
+    return {
+      matches: rooms.size,
+      connections: [...rooms.values()].reduce((n, room) => n + room.size, 0),
+    };
+  }
 
-  return wss;
+  return { attach, broadcastBall, broadcastChat, stats };
 }
+
+module.exports = { createHub };
