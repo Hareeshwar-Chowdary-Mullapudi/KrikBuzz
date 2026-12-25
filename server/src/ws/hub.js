@@ -1,17 +1,25 @@
 const { WebSocketServer } = require('ws');
+const prisma = require('../config/prisma');
 const ballService = require('../services/ball.service');
+
+const HEARTBEAT_MS = parseInt(process.env.WS_HEARTBEAT_MS || '30000', 10);
 
 /**
  * WebSocket hub — fans out every ball to every connected fan of a match (M3).
  *
  * Contract: ws://host/ws?matchId=<id>&since=<seq>
- *  - On connect, the server replays every stored ball with seq > `since`
- *    (in order) before any live ball is forwarded, so reconnecting fans
- *    never miss a delivery.
  *  - Live messages are JSON: { "type": "ball", "seq": <int>, "ball": {...} }
+ *  - On (re)connect, every stored ball with seq > `since` is replayed IN
+ *    ORDER, then a { type: "caught_up" } marker, then live balls.
  *
- * Rooms are per-match. G1 (Redis pub/sub across instances) will slot in
- * behind broadcastBall() later without changing the client contract.
+ * Replay/live race safety: a replaying client stays in the room (so no ball
+ * is missed), but live broadcasts are BUFFERED per client until the DB
+ * replay finishes. The buffer is then flushed with seq-based dedupe, so the
+ * client sees each ball exactly once, in order — even if balls were being
+ * broadcast while its replay query was running.
+ *
+ * Heartbeat: server pings every 30s; clients that miss two pongs are
+ * terminated so rooms don't leak dead connections.
  */
 
 function createHub() {
@@ -19,17 +27,24 @@ function createHub() {
 
   /** matchId -> Set<ws> */
   const rooms = new Map();
+  /** ws -> { matchId, replaying, queue, lastSent } */
+  const clients = new Map();
 
-  function join(matchId, ws) {
+  function join(matchId, ws, state) {
     if (!rooms.has(matchId)) rooms.set(matchId, new Set());
     rooms.get(matchId).add(ws);
+    clients.set(ws, { matchId, ...state });
   }
 
-  function leave(matchId, ws) {
-    const room = rooms.get(matchId);
-    if (!room) return;
-    room.delete(ws);
-    if (room.size === 0) rooms.delete(matchId);
+  function leave(ws) {
+    const client = clients.get(ws);
+    if (!client) return;
+    const room = rooms.get(client.matchId);
+    if (room) {
+      room.delete(ws);
+      if (room.size === 0) rooms.delete(client.matchId);
+    }
+    clients.delete(ws);
   }
 
   function send(ws, message) {
@@ -38,87 +53,136 @@ function createHub() {
     }
   }
 
-  /** Fan out a stored ball to everyone watching the match. */
+  /** Fan out a stored ball; replaying clients buffer it for ordered flush. */
   function broadcastBall(matchId, ball) {
     const room = rooms.get(matchId);
     if (!room) return;
-    const payload = JSON.stringify({ type: 'ball', seq: ball.seq, ball });
+    for (const ws of room) {
+      const client = clients.get(ws);
+      if (!client) continue;
+      if (client.replaying) {
+        client.queue.push(ball);
+      } else if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'ball', seq: ball.seq, ball }));
+      }
+    }
+  }
+
+  /** Fan out any event (chat, innings_break, match_result, …). */
+  function broadcastEvent(matchId, event) {
+    const room = rooms.get(matchId);
+    if (!room) return;
+    const payload = JSON.stringify(event);
     for (const ws of room) {
       if (ws.readyState === ws.OPEN) ws.send(payload);
     }
   }
 
-  /** Fan out a chat message to everyone watching the match. */
   function broadcastChat(matchId, message) {
-    const room = rooms.get(matchId);
-    if (!room) return;
-    const payload = JSON.stringify({ type: 'chat', message });
-    for (const ws of room) {
-      if (ws.readyState === ws.OPEN) ws.send(payload);
-    }
+    broadcastEvent(matchId, { type: 'chat', message });
   }
 
   async function handleConnection(ws, matchId, since) {
-    join(matchId, ws);
     ws.isAlive = true;
     ws.on('pong', () => {
       ws.isAlive = true;
     });
 
-    // Replay missed balls in order before live ones arrive (M3).
+    // Unknown match: say so and close cleanly instead of hanging.
+    const match = await prisma.match.findUnique({ where: { id: matchId }, select: { id: true } });
+    if (!match) {
+      send(ws, { type: 'error', error: `Match not found: ${matchId}` });
+      ws.close(4004, 'match not found');
+      return;
+    }
+
+    // Join immediately (so nothing is missed) but buffer live balls until
+    // the replay from PostgreSQL completes.
+    const state = { replaying: true, queue: [], lastSent: since };
+    join(matchId, ws, state);
+
+    const client = clients.get(ws);
     try {
       const missed = await ballService.getBallsSince(matchId, since);
       for (const ball of missed) {
-        send(ws, { type: 'ball', seq: ball.seq, ball, replayed: true });
+        if (ball.seq > client.lastSent) {
+          send(ws, { type: 'ball', seq: ball.seq, ball, replayed: true });
+          client.lastSent = ball.seq;
+        }
       }
-      send(ws, { type: 'caught_up', matchId });
+      // Flush anything broadcast while the replay query was running.
+      for (const ball of client.queue) {
+        if (ball.seq > client.lastSent) {
+          send(ws, { type: 'ball', seq: ball.seq, ball });
+          client.lastSent = ball.seq;
+        }
+      }
+      client.queue = [];
+      client.replaying = false;
+      send(ws, { type: 'caught_up', matchId, seq: client.lastSent });
     } catch (err) {
       console.error('[ws] replay failed:', err.message);
       send(ws, { type: 'error', error: 'Failed to replay missed balls' });
+      client.queue = [];
+      client.replaying = false;
     }
 
-    ws.on('close', () => leave(matchId, ws));
-    ws.on('error', () => leave(matchId, ws));
+    ws.on('close', () => leave(ws));
+    ws.on('error', () => leave(ws));
   }
 
   /** Attach to an existing HTTP server, only upgrading /ws requests. */
   function attach(server) {
     server.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url, 'http://localhost');
+      let url;
+      try {
+        url = new URL(req.url, 'http://localhost');
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (url.pathname !== '/ws') {
         socket.destroy();
         return;
       }
       const matchId = url.searchParams.get('matchId');
-      const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
+      const sinceRaw = parseInt(url.searchParams.get('since') || '0', 10);
+      const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
       if (!matchId) {
         socket.destroy();
         return;
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        handleConnection(ws, matchId, since);
+        handleConnection(ws, matchId, since).catch((err) => {
+          console.error('[ws] connection setup failed:', err.message);
+          ws.close(1011, 'internal error');
+        });
       });
     });
 
     // Heartbeat: drop dead connections so rooms don't leak.
     const heartbeat = setInterval(() => {
       wss.clients.forEach((ws) => {
-        if (ws.isAlive === false) return ws.terminate();
+        if (ws.isAlive === false) {
+          leave(ws);
+          return ws.terminate();
+        }
         ws.isAlive = false;
         ws.ping();
       });
-    }, 30000);
+    }, HEARTBEAT_MS);
     wss.on('close', () => clearInterval(heartbeat));
   }
 
   function stats() {
     return {
       matches: rooms.size,
-      connections: [...rooms.values()].reduce((n, room) => n + room.size, 0),
+      connections: clients.size,
+      replaying: [...clients.values()].filter((c) => c.replaying).length,
     };
   }
 
-  return { attach, broadcastBall, broadcastChat, stats };
+  return { attach, broadcastBall, broadcastChat, broadcastEvent, stats };
 }
 
 module.exports = { createHub };

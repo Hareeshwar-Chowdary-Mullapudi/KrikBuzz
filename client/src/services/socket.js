@@ -13,6 +13,7 @@ export function createMatchSocket({ matchId, onMessage, onStatus }) {
   let reconnectTimer = null
 
   function connect() {
+    if (closedByUser) return
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
     ws = new WebSocket(`${proto}://${window.location.host}/ws?matchId=${matchId}&since=${lastSeq}`)
 
@@ -37,9 +38,7 @@ export function createMatchSocket({ matchId, onMessage, onStatus }) {
     ws.onclose = () => {
       if (closedByUser) return
       onStatus?.('reconnecting')
-      const delay = Math.min(1000 * 2 ** attempts, 10_000)
-      attempts += 1
-      reconnectTimer = setTimeout(connect, delay)
+      scheduleReconnect()
     }
 
     ws.onerror = () => {
@@ -47,11 +46,31 @@ export function createMatchSocket({ matchId, onMessage, onStatus }) {
     }
   }
 
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimer)
+    // Exponential backoff capped at 10s.
+    const delay = Math.min(1000 * 2 ** attempts, 10_000)
+    attempts += 1
+    reconnectTimer = setTimeout(connect, delay)
+  }
+
+  // Network recovery: reconnect immediately instead of waiting out the backoff.
+  function handleOnline() {
+    if (closedByUser) return
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      attempts = 0
+      clearTimeout(reconnectTimer)
+      connect()
+    }
+  }
+  window.addEventListener('online', handleOnline)
+
   connect()
 
   return {
     close() {
       closedByUser = true
+      window.removeEventListener('online', handleOnline)
       clearTimeout(reconnectTimer)
       ws?.close()
     },

@@ -245,6 +245,14 @@ model SimulatorState {
   nonStrikerId   String?
   bowlerId       String?
   lastSeq        Int             @default(0)
+  // Demo cycles: seq NEVER resets — cycleStartSeq marks where the current
+  // cycle's deliveries begin, so scorecards only count the current cycle.
+  cycle          Int             @default(1)
+  cycleStartSeq  Int             @default(0)
+  target         Int? // runs needed for the chasing side (innings 1 runs + 1)
+  // Instance lease: prevents duplicate simulators across processes.
+  ownerId        String?
+  heartbeatAt    DateTime?
   startedAt      DateTime?
   updatedAt      DateTime        @updatedAt
 }

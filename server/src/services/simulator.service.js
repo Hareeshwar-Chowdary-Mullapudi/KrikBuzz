@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const env = require('../config/env');
 const ballService = require('./ball.service');
@@ -5,14 +6,21 @@ const scoring = require('./scoring.service');
 
 /**
  * Ball simulator — drives the always-live demo match (id: "demo").
- * Emits one ball every `intervalMs` (default 3s) and loops forever:
- * when the match finishes it resets and starts again.
  *
- * Run state is persisted in the SimulatorState table, so a server restart
- * resumes exactly where it left off instead of double-bowling.
+ * Guarantees:
+ *  - One ball every `intervalMs` (default 3000ms), looping forever
+ *  - Full match flow: innings 1 -> innings break (target set) -> chase ->
+ *    result (win by runs / win by wickets / tie) -> automatic new cycle
+ *  - Every ball is SAVED before it is broadcast
+ *  - Sequence numbers never reset across cycles (cycleStartSeq marks the
+ *    current cycle's first delivery; old balls stay in the DB)
+ *  - No duplicate instances: an in-process timer guard plus a DB lease
+ *    (ownerId + heartbeat) claimed conditionally
+ *  - Crash/restart safe: all positions live in SimulatorState, so a fresh
+ *    process resumes exactly where the last one stopped
  */
 
-const MAX_OVERS = 20;
+const MAX_OVERS = parseInt(process.env.SIM_MAX_OVERS || '20', 10);
 const WICKETS_PER_SIDE = 10;
 
 // Weighted outcomes: [runs, weight]
@@ -32,9 +40,10 @@ function pickWeighted(pairs) {
 
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
-let timer = null;
+// ---------------------------------------------------------------------------
+// Match context helpers
+// ---------------------------------------------------------------------------
 
-/** Load the demo match with both squads ordered by batting order. */
 async function loadMatchContext(matchId) {
   const match = await prisma.match.findUnique({
     where: { id: matchId },
@@ -47,61 +56,23 @@ async function loadMatchContext(matchId) {
   return match;
 }
 
-function battingXi(match, inningsNumber) {
-  return inningsNumber === 1 ? match.teamA.players : match.teamB.players;
-}
-
-function bowlingXi(match, inningsNumber) {
-  return inningsNumber === 1 ? match.teamB.players : match.teamA.players;
-}
+const battingXi = (match, n) => (n === 1 ? match.teamA.players : match.teamB.players);
+const bowlingXi = (match, n) => (n === 1 ? match.teamB.players : match.teamA.players);
 
 function bowlersOf(xi) {
   const specialist = xi.filter((p) => p.role === 'BOWLER' || p.role === 'ALL_ROUNDER');
   return specialist.length > 0 ? specialist : xi.slice(-5);
 }
 
-async function getState(matchId) {
-  return prisma.simulatorState.upsert({
-    where: { matchId },
-    update: {},
-    create: { matchId },
-  });
+/** Scorecard for the CURRENT cycle only (seq > cycleStartSeq). */
+function cycleScorecard(matchId, inningsNumber, state) {
+  return ballService.getScorecard(matchId, inningsNumber, state.cycleStartSeq);
 }
 
-async function saveState(matchId, patch) {
-  return prisma.simulatorState.update({ where: { matchId }, data: patch });
-}
+// ---------------------------------------------------------------------------
+// Delivery generation — every combination valid under scoring.validateDelivery
+// ---------------------------------------------------------------------------
 
-/** Wipe all match data and restart — keeps the demo looping forever. */
-async function resetMatch(matchId) {
-  await prisma.$transaction(async (tx) => {
-    await tx.ball.deleteMany({ where: { matchId } });
-    await tx.over.deleteMany({ where: { innings: { matchId } } });
-    await tx.innings.deleteMany({ where: { matchId } });
-    await tx.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
-  });
-  const match = await loadMatchContext(matchId);
-  const xi = battingXi(match, 1);
-  const bowlers = bowlersOf(bowlingXi(match, 1));
-  return saveState(matchId, {
-    status: 'RUNNING',
-    currentInnings: 1,
-    currentOver: 1,
-    currentBall: 1,
-    strikerId: xi[0].id,
-    nonStrikerId: xi[1].id,
-    bowlerId: bowlers[0].id,
-    lastSeq: 0,
-    startedAt: new Date(),
-  });
-}
-
-/**
- * Generate a realistic delivery covering every scoring scenario:
- * dot/runs/boundaries/sixes, wickets, wides, no-balls (with optional
- * runs off the bat), byes and leg-byes. Every combination is valid
- * under scoring.validateDelivery.
- */
 function generateBall(state) {
   const base = {
     inningsNumber: state.currentInnings,
@@ -113,8 +84,8 @@ function generateBall(state) {
 
   const roll = Math.random();
 
-  // ~4% wide (occasionally an extra wide run, or a stumping)
   if (roll < 0.04) {
+    // Wide (occasionally 2 wides, or a stumping)
     const stumped = Math.random() < 0.05;
     return {
       ...base,
@@ -126,9 +97,8 @@ function generateBall(state) {
       wicketKind: stumped ? 'STUMPED' : null,
     };
   }
-
-  // ~3% no-ball — sometimes with runs off the bat; only run-out is out
   if (roll < 0.07) {
+    // No-ball, sometimes with runs off the bat; only run-out is out
     const runOut = Math.random() < 0.03;
     return {
       ...base,
@@ -140,9 +110,8 @@ function generateBall(state) {
       wicketKind: runOut ? 'RUN_OUT' : null,
     };
   }
-
-  // ~3% byes / leg-byes (legal, team extras only)
-  if (roll < 0.10) {
+  if (roll < 0.1) {
+    // Byes / leg-byes
     return {
       ...base,
       runs: 0,
@@ -152,9 +121,8 @@ function generateBall(state) {
       isWicket: false,
     };
   }
-
-  // ~6% wicket off a legal delivery
   if (roll < 0.16) {
+    // Wicket off a legal delivery
     return {
       ...base,
       runs: 0,
@@ -165,8 +133,6 @@ function generateBall(state) {
       wicketKind: pick(WICKET_KINDS),
     };
   }
-
-  // Normal legal delivery
   return {
     ...base,
     runs: pickWeighted(OUTCOMES),
@@ -177,8 +143,12 @@ function generateBall(state) {
   };
 }
 
-/** Advance striker/bowler/over bookkeeping and persist it. Returns patch. */
-async function advanceState(match, state, ball, scorecard) {
+// ---------------------------------------------------------------------------
+// State transitions
+// ---------------------------------------------------------------------------
+
+/** Advance strike/over/bowler after a ball. Returns the state patch. */
+function advancePositions(match, state, ball, inningsCard) {
   const xi = battingXi(match, state.currentInnings);
   const bowlers = bowlersOf(bowlingXi(match, state.currentInnings));
   const patch = { lastSeq: ball.seq };
@@ -192,7 +162,7 @@ async function advanceState(match, state, ball, scorecard) {
   if (scoring.shouldSwapStrike(ball)) swap();
 
   if (ball.isWicket) {
-    const next = xi[scorecard.wickets + 1]; // next batter in
+    const next = xi[inningsCard.wickets + 1]; // next batter in
     if (next) strikerId = next.id;
   }
 
@@ -200,7 +170,6 @@ async function advanceState(match, state, ball, scorecard) {
     let over = state.currentOver;
     let ballInOver = state.currentBall + 1;
     let bowlerId = state.bowlerId;
-
     if (ballInOver > 6) {
       over += 1;
       ballInOver = 1;
@@ -211,85 +180,266 @@ async function advanceState(match, state, ball, scorecard) {
   }
 
   Object.assign(patch, { strikerId, nonStrikerId });
-
-  // End of innings: 10 wickets or 20 overs.
-  const inningsOver =
-    scorecard.wickets >= WICKETS_PER_SIDE || scorecard.legalBalls >= MAX_OVERS * 6;
-  if (inningsOver) {
-    if (state.currentInnings === 1) {
-      const xi2 = battingXi(match, 2);
-      const bowlers2 = bowlersOf(bowlingXi(match, 2));
-      Object.assign(patch, {
-        currentInnings: 2,
-        currentOver: 1,
-        currentBall: 1,
-        strikerId: xi2[0].id,
-        nonStrikerId: xi2[1].id,
-        bowlerId: bowlers2[0].id,
-      });
-      await prisma.match.update({ where: { id: match.id }, data: { status: 'INNINGS_BREAK' } });
-      // TODO(G2): AI innings summary with 3 highlights goes here.
-      setTimeout(
-        () => prisma.match.update({ where: { id: match.id }, data: { status: 'LIVE' } }).catch(() => {}),
-        10_000
-      );
-    } else {
-      await prisma.match.update({ where: { id: match.id }, data: { status: 'FINISHED' } });
-      Object.assign(patch, { status: 'PAUSED' });
-      // Loop forever: reset and restart after a short break.
-      setTimeout(() => resetMatch(match.id).catch((e) => console.error('[simulator] reset failed:', e)), 30_000);
-    }
-  }
-
   return patch;
 }
 
-async function tick(hub, matchId) {
-  const [match, state] = await Promise.all([loadMatchContext(matchId), getState(matchId)]);
-  if (state.status !== 'RUNNING') return;
-
-  const ballData = generateBall(state, match);
-  const ball = await ballService.recordBall(matchId, ballData);
-
-  const scorecard = await ballService.getScorecard(matchId, state.currentInnings);
-  const patch = await advanceState(match, state, ball, scorecard);
-  await saveState(matchId, patch);
-
-  hub.broadcastBall(matchId, ball);
-  // TODO(M6a): generate AI commentary async and push a follow-up message.
+function inningsStartPatch(match, inningsNumber) {
+  const xi = battingXi(match, inningsNumber);
+  const bowlers = bowlersOf(bowlingXi(match, inningsNumber));
+  return {
+    currentInnings: inningsNumber,
+    currentOver: 1,
+    currentBall: 1,
+    strikerId: xi[0].id,
+    nonStrikerId: xi[1].id,
+    bowlerId: bowlers[0].id,
+  };
 }
 
-async function start(hub) {
-  const matchId = env.demoMatchId;
-  const state = await getState(matchId);
+const inningsExhausted = (card) =>
+  card.wickets >= WICKETS_PER_SIDE || card.legalBalls >= MAX_OVERS * 6;
 
-  if (state.status === 'STOPPED') {
-    // First boot (or after a stop): resume from wherever the DB left off.
-    const latest = await ballService.getLatestBall(matchId);
-    if (!latest) {
-      await resetMatch(matchId);
-    } else {
-      await saveState(matchId, { status: 'RUNNING', startedAt: state.startedAt ?? new Date() });
-    }
-  } else if (state.status === 'PAUSED') {
-    await saveState(matchId, { status: 'RUNNING' });
+// ---------------------------------------------------------------------------
+// The simulator instance
+// ---------------------------------------------------------------------------
+
+function createSimulator(options = {}) {
+  const matchId = options.matchId || env.demoMatchId;
+  const intervalMs = options.intervalMs || env.simulatorIntervalMs;
+  const inningsBreakMs = options.inningsBreakMs ?? 10_000;
+  const cycleBreakMs = options.cycleBreakMs ?? 30_000;
+  const staleMs = options.staleMs ?? 15_000;
+  const ownerId = options.ownerId || crypto.randomUUID();
+
+  let timer = null;
+  let ticking = false;
+  const pendingTimeouts = new Set();
+
+  /** setTimeout that stop() can cancel — used for break transitions. */
+  function schedule(fn, ms) {
+    const handle = setTimeout(async () => {
+      pendingTimeouts.delete(handle);
+      try {
+        await fn();
+      } catch (err) {
+        console.error('[simulator] scheduled transition failed:', err.message);
+      }
+    }, ms);
+    pendingTimeouts.add(handle);
+    return handle;
   }
 
-  const interval = state.intervalMs || env.simulatorIntervalMs;
-  console.log(`[simulator] running demo match "${matchId}", one ball every ${interval}ms`);
+  async function saveState(patch) {
+    return prisma.simulatorState.update({ where: { matchId }, data: patch });
+  }
 
-  timer = setInterval(() => {
-    tick(hub, matchId).catch((err) => console.error('[simulator] tick failed:', err.message));
-  }, interval);
+  /** Claim the DB lease so no second instance can drive this match. */
+  async function claim() {
+    const staleBefore = new Date(Date.now() - staleMs);
+    const res = await prisma.simulatorState.updateMany({
+      where: {
+        matchId,
+        OR: [
+          { ownerId: null },
+          { ownerId },
+          { heartbeatAt: null },
+          { heartbeatAt: { lt: staleBefore } },
+        ],
+      },
+      data: { ownerId, heartbeatAt: new Date() },
+    });
+    return res.count === 1;
+  }
+
+  async function heartbeat() {
+    await prisma.simulatorState
+      .updateMany({ where: { matchId, ownerId }, data: { heartbeatAt: new Date() } })
+      .catch(() => {});
+  }
+
+  async function ensureState() {
+    return prisma.simulatorState.upsert({
+      where: { matchId },
+      update: {},
+      create: { matchId, intervalMs },
+    });
+  }
+
+  /** Begin a fresh demo cycle — balls are kept, seq keeps climbing. */
+  async function startNewCycle(hub, match, state) {
+    const patch = {
+      ...inningsStartPatch(match, 1),
+      status: 'RUNNING',
+      cycle: state.cycle + 1,
+      cycleStartSeq: state.lastSeq, // everything after this belongs to the new cycle
+      target: null,
+      startedAt: new Date(),
+    };
+    await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
+    await saveState(patch);
+    console.log(`[simulator] match "${matchId}" cycle ${patch.cycle} started (seq continues from ${state.lastSeq})`);
+  }
+
+  async function finishMatch(hub, match, state, chaseCard) {
+    const target = state.target;
+    let result;
+    if (chaseCard.runs >= target) {
+      result = `${match.teamB.name} won by ${WICKETS_PER_SIDE - chaseCard.wickets} wickets`;
+    } else if (chaseCard.runs === target - 1) {
+      result = 'Match tied';
+    } else {
+      result = `${match.teamA.name} won by ${target - 1 - chaseCard.runs} runs`;
+    }
+
+    await prisma.match.update({ where: { id: matchId }, data: { status: 'FINISHED' } });
+    await saveState({ status: 'PAUSED' });
+    hub.broadcastEvent(matchId, {
+      type: 'match_result',
+      result,
+      cycle: state.cycle,
+      target,
+      lastSeq: state.lastSeq, // seq of the final ball of this cycle
+      chase: { runs: chaseCard.runs, wickets: chaseCard.wickets, overs: chaseCard.overs },
+    });
+    console.log(`[simulator] match "${matchId}" finished: ${result}`);
+
+    // Automatic new demo cycle after a short break.
+    schedule(async () => {
+      const fresh = await ensureState();
+      // Another owner may have taken over during the break.
+      if (fresh.ownerId && fresh.ownerId !== ownerId) return;
+      await startNewCycle(hub, match, fresh);
+    }, cycleBreakMs);
+  }
+
+  async function endFirstInnings(hub, match, state, card) {
+    const target = card.runs + 1;
+    await prisma.match.update({ where: { id: matchId }, data: { status: 'INNINGS_BREAK' } });
+    await saveState({ status: 'PAUSED', target });
+    hub.broadcastEvent(matchId, {
+      type: 'innings_break',
+      target,
+      innings1: { runs: card.runs, wickets: card.wickets, overs: card.overs },
+    });
+    console.log(`[simulator] innings break — ${match.teamA.name} ${card.runs}/${card.wickets}, target ${target}`);
+    // TODO(G2): AI innings summary with 3 highlights goes here.
+
+    schedule(async () => {
+      const fresh = await ensureState();
+      if (fresh.ownerId && fresh.ownerId !== ownerId) return;
+      await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
+      await saveState({ ...inningsStartPatch(match, 2), status: 'RUNNING' });
+    }, inningsBreakMs);
+  }
+
+  async function tick(hub) {
+    if (ticking) return; // a slow tick must never overlap the next one
+    ticking = true;
+    try {
+      const [match, state] = await Promise.all([loadMatchContext(matchId), ensureState()]);
+      if (state.status !== 'RUNNING' || state.ownerId !== ownerId) return;
+
+      // 1. Generate -> 2. SAVE -> 3. advance -> 4. broadcast (never before save)
+      const ballData = generateBall(state);
+      const ball = await ballService.recordBall(matchId, ballData);
+
+      const card = await cycleScorecard(matchId, state.currentInnings, state);
+      const patch = advancePositions(match, state, ball, card);
+      await saveState(patch);
+      heartbeat();
+
+      hub.broadcastBall(matchId, ball);
+
+      // Match-flow transitions (after the ball is out)
+      if (state.currentInnings === 1 && inningsExhausted(card)) {
+        await endFirstInnings(hub, match, { ...state, ...patch }, card);
+      } else if (state.currentInnings === 2) {
+        const chaseOver = card.runs >= state.target || inningsExhausted(card);
+        if (chaseOver) await finishMatch(hub, match, { ...state, ...patch }, card);
+      }
+    } catch (err) {
+      console.error('[simulator] tick failed:', err.message);
+    } finally {
+      ticking = false;
+    }
+  }
+
+  async function start(hub) {
+    if (timer) {
+      console.log('[simulator] already running in this process — ignoring duplicate start');
+      return false;
+    }
+    await ensureState();
+
+    // Claim the lease; a crashed owner's heartbeat goes stale within staleMs.
+    let claimed = await claim();
+    for (let attempt = 0; !claimed && attempt < 5; attempt++) {
+      await new Promise((r) => setTimeout(r, Math.min(staleMs, 3000)));
+      claimed = await claim();
+    }
+    if (!claimed) {
+      console.error(`[simulator] another live instance owns match "${matchId}" — not starting`);
+      return false;
+    }
+
+    const state = await ensureState();
+    if (state.status !== 'PAUSED') {
+      // Fresh boot or clean resume: mark RUNNING. If the match has no balls
+      // yet in this cycle, initialize positions for innings 1.
+      const match = await loadMatchContext(matchId);
+      const needsInit = !state.strikerId || state.currentInnings == null;
+      await saveState({
+        status: 'RUNNING',
+        startedAt: state.startedAt ?? new Date(),
+        ...(needsInit ? inningsStartPatch(match, 1) : {}),
+      });
+      if (state.status === 'STOPPED') {
+        console.log(`[simulator] resuming match "${matchId}" from seq ${state.lastSeq} (cycle ${state.cycle}, innings ${state.currentInnings}, over ${state.currentOver}.${state.currentBall})`);
+      }
+    } else {
+      // PAUSED means we stopped mid-break — the resume timers died with the
+      // previous process, so rebuild the transition from persisted state.
+      const match = await loadMatchContext(matchId);
+      if (match.status === 'INNINGS_BREAK') {
+        console.log(`[simulator] recovering innings break — starting innings 2 (target ${state.target})`);
+        await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
+        await saveState({ ...inningsStartPatch(match, 2), status: 'RUNNING' });
+      } else if (match.status === 'FINISHED') {
+        console.log('[simulator] recovering finished match — starting new cycle');
+        await startNewCycle(hub, match, state);
+      } else {
+        await saveState({ status: 'RUNNING' });
+      }
+    }
+
+    console.log(`[simulator] running match "${matchId}", one ball every ${intervalMs}ms (owner ${ownerId.slice(0, 8)})`);
+    timer = setInterval(() => tick(hub), intervalMs);
+    return true;
+  }
+
+  async function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+    for (const handle of pendingTimeouts) clearTimeout(handle);
+    pendingTimeouts.clear();
+    await prisma.simulatorState
+      .updateMany({ where: { matchId, ownerId }, data: { status: 'STOPPED', ownerId: null } })
+      .catch(() => {});
+  }
+
+  return { start, stop, ownerId, get running() { return timer !== null; } };
+}
+
+// Default singleton used by the server entry point.
+let defaultSimulator = null;
+
+async function start(hub) {
+  if (!defaultSimulator) defaultSimulator = createSimulator();
+  return defaultSimulator.start(hub);
 }
 
 async function stop() {
-  if (timer) clearInterval(timer);
-  timer = null;
-  const matchId = env.demoMatchId;
-  await prisma.simulatorState
-    .update({ where: { matchId }, data: { status: 'STOPPED' } })
-    .catch(() => {});
+  if (defaultSimulator) await defaultSimulator.stop();
 }
 
-module.exports = { start, stop, resetMatch };
+module.exports = { start, stop, createSimulator };

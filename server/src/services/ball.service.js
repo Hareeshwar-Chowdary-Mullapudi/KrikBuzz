@@ -130,15 +130,27 @@ async function saveCommentary(ballId, text, model = null) {
   });
 }
 
+/** Where the current demo cycle begins (0 for non-simulated matches). */
+async function getCycleStartSeq(matchId) {
+  const state = await prisma.simulatorState.findUnique({
+    where: { matchId },
+    select: { cycleStartSeq: true },
+  });
+  return state?.cycleStartSeq ?? 0;
+}
+
 /**
  * Derive the scorecard from stored balls via the scoring engine —
  * always accurate to the ball, overs from legal deliveries only.
+ * `sinceSeq` scopes it to the current demo cycle.
  */
-async function getScorecard(matchId, inningsNumber = null) {
+async function getScorecard(matchId, inningsNumber = null, sinceSeq = 0) {
   const inningsFilter = inningsNumber
     ? { innings: { number: inningsNumber } }
     : {};
-  const balls = await prisma.ball.findMany({ where: { matchId, ...inningsFilter } });
+  const balls = await prisma.ball.findMany({
+    where: { matchId, seq: { gt: sinceSeq }, ...inningsFilter },
+  });
 
   return {
     ...scoring.computeScorecard(balls),
@@ -187,6 +199,7 @@ module.exports = {
   getBallsSince,
   getLatestBall,
   getScorecard,
+  getCycleStartSeq,
   getPlayerStats,
   getNextSeq,
   saveCommentary,

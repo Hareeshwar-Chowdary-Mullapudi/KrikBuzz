@@ -39,7 +39,8 @@ async function getBalls(req, res, next) {
 async function getScorecard(req, res, next) {
   try {
     const innings = req.query.innings ? parseInt(req.query.innings, 10) : null;
-    const scorecard = await ballService.getScorecard(req.params.id, innings);
+    const cycleStartSeq = await ballService.getCycleStartSeq(req.params.id);
+    const scorecard = await ballService.getScorecard(req.params.id, innings, cycleStartSeq);
     const stats = await ballService.getPlayerStats(req.params.id, innings);
     res.json({ scorecard, ...stats });
   } catch (err) {

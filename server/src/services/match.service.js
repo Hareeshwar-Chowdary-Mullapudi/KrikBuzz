@@ -24,11 +24,11 @@ async function listMatches() {
     orderBy: { createdAt: 'desc' },
     include: matchInclude,
   });
-  // Attach a live scorecard summary to each match.
+  // Attach a live scorecard summary (current demo cycle only) to each match.
   return Promise.all(
     matches.map(async (m) => ({
       ...flatten(m),
-      scorecard: await ballService.getScorecard(m.id),
+      scorecard: await ballService.getScorecard(m.id, null, await ballService.getCycleStartSeq(m.id)),
     }))
   );
 }
