@@ -1,6 +1,7 @@
 const prisma = require('../config/prisma');
 const env = require('../config/env');
 const ballService = require('./ball.service');
+const scoring = require('./scoring.service');
 
 /**
  * Ball simulator — drives the always-live demo match (id: "demo").
@@ -95,10 +96,13 @@ async function resetMatch(matchId) {
   });
 }
 
-function generateBall(state, match) {
-  const isWicket = Math.random() < 0.06;
-  const isWide = !isWicket && Math.random() < 0.04;
-
+/**
+ * Generate a realistic delivery covering every scoring scenario:
+ * dot/runs/boundaries/sixes, wickets, wides, no-balls (with optional
+ * runs off the bat), byes and leg-byes. Every combination is valid
+ * under scoring.validateDelivery.
+ */
+function generateBall(state) {
   const base = {
     inningsNumber: state.currentInnings,
     overNumber: state.currentOver,
@@ -107,17 +111,69 @@ function generateBall(state, match) {
     bowlerId: state.bowlerId,
   };
 
-  if (isWide) {
-    return { ...base, runs: 0, extras: 1, extraType: 'WIDE', isLegal: false, isWicket: false };
+  const roll = Math.random();
+
+  // ~4% wide (occasionally an extra wide run, or a stumping)
+  if (roll < 0.04) {
+    const stumped = Math.random() < 0.05;
+    return {
+      ...base,
+      runs: 0,
+      extras: Math.random() < 0.15 ? 2 : 1,
+      extraType: 'WIDE',
+      isLegal: false,
+      isWicket: stumped,
+      wicketKind: stumped ? 'STUMPED' : null,
+    };
   }
+
+  // ~3% no-ball — sometimes with runs off the bat; only run-out is out
+  if (roll < 0.07) {
+    const runOut = Math.random() < 0.03;
+    return {
+      ...base,
+      runs: runOut ? 0 : pickWeighted([[0, 40], [1, 30], [4, 20], [6, 10]]),
+      extras: 1,
+      extraType: 'NO_BALL',
+      isLegal: false,
+      isWicket: runOut,
+      wicketKind: runOut ? 'RUN_OUT' : null,
+    };
+  }
+
+  // ~3% byes / leg-byes (legal, team extras only)
+  if (roll < 0.10) {
+    return {
+      ...base,
+      runs: 0,
+      extras: pickWeighted([[1, 60], [2, 25], [4, 15]]),
+      extraType: Math.random() < 0.5 ? 'BYE' : 'LEG_BYE',
+      isLegal: true,
+      isWicket: false,
+    };
+  }
+
+  // ~6% wicket off a legal delivery
+  if (roll < 0.16) {
+    return {
+      ...base,
+      runs: 0,
+      extras: 0,
+      extraType: null,
+      isLegal: true,
+      isWicket: true,
+      wicketKind: pick(WICKET_KINDS),
+    };
+  }
+
+  // Normal legal delivery
   return {
     ...base,
-    runs: isWicket ? 0 : pickWeighted(OUTCOMES),
+    runs: pickWeighted(OUTCOMES),
     extras: 0,
     extraType: null,
     isLegal: true,
-    isWicket,
-    wicketKind: isWicket ? pick(WICKET_KINDS) : null,
+    isWicket: false,
   };
 }
 
@@ -133,7 +189,7 @@ async function advanceState(match, state, ball, scorecard) {
     [strikerId, nonStrikerId] = [nonStrikerId, strikerId];
   };
 
-  if ((ball.runs + ball.extras) % 2 === 1) swap();
+  if (scoring.shouldSwapStrike(ball)) swap();
 
   if (ball.isWicket) {
     const next = xi[scorecard.wickets + 1]; // next batter in

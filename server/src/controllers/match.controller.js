@@ -33,6 +33,21 @@ async function getBalls(req, res, next) {
 }
 
 /**
+ * GET /api/matches/:id/scorecard?innings=<n>
+ * Match totals (legal-ball overs, run rate) plus full batting/bowling cards.
+ */
+async function getScorecard(req, res, next) {
+  try {
+    const innings = req.query.innings ? parseInt(req.query.innings, 10) : null;
+    const scorecard = await ballService.getScorecard(req.params.id, innings);
+    const stats = await ballService.getPlayerStats(req.params.id, innings);
+    res.json({ scorecard, ...stats });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
  * POST /api/matches/:id/simulate — admin only.
  * Body may specify inningsNumber/overNumber/ballInOver/runs/extras/etc.
  * Batsman/bowler default to the current simulator state so ad-hoc balls
@@ -77,4 +92,4 @@ async function simulateBall(req, res, next) {
   }
 }
 
-module.exports = { listMatches, getMatch, getBalls, simulateBall };
+module.exports = { listMatches, getMatch, getBalls, getScorecard, simulateBall };

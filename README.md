@@ -98,7 +98,9 @@ node scripts/verify-db.js   # 23 checks: relations, constraints, scorecard,
 
 ## Roadmap
 
-- [x] M1 auth + roles, M2 sequenced live feed, M3 WS fan-out with replay (foundations)
+- [x] M1 auth + roles (JWT, bcrypt, Zod validation, server-enforced roles)
+- [x] M2 scoring engine: all extras, legal-ball overs, player stats, sequenced storage
+- [x] M3 WS fan-out with ordered replay on reconnect (foundations)
 - [ ] M4 predictions UI + auto-settlement, M5 AI chat moderation, M6 LLM commentary & Ask
 - [ ] G1 Redis pub/sub multi-instance WS, G2 AI innings summary
 - [ ] Bonus: wicket push notifications, offline PWA scorecard, voice Ask

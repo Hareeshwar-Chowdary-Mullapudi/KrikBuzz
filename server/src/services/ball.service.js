@@ -1,4 +1,5 @@
 const prisma = require('../config/prisma');
+const scoring = require('./scoring.service');
 
 /**
  * Ball + scorecard data access.
@@ -68,6 +69,9 @@ async function ensureOver(tx, inningsId, number, bowlerId) {
  * Returns the stored ball (flattened).
  */
 async function recordBall(matchId, data) {
+  // Cricket rules are enforced before anything touches the DB (M2).
+  scoring.validateDelivery(data);
+
   const created = await prisma.$transaction(async (tx) => {
     const match = await tx.match.findUnique({ where: { id: matchId } });
     if (!match) throw Object.assign(new Error(`Match not found: ${matchId}`), { status: 404 });
@@ -88,7 +92,7 @@ async function recordBall(matchId, data) {
         runs: data.runs ?? 0,
         extras: data.extras ?? 0,
         extraType: data.extraType ?? null,
-        isLegal: data.isLegal ?? true,
+        isLegal: data.isLegal ?? scoring.defaultIsLegal(data.extraType ?? null),
         isWicket: data.isWicket ?? false,
         wicketKind: data.wicketKind ?? null,
       },
@@ -127,8 +131,8 @@ async function saveCommentary(ballId, text, model = null) {
 }
 
 /**
- * Derive the scorecard from stored balls — always accurate to the ball.
- * Overs count legal deliveries only.
+ * Derive the scorecard from stored balls via the scoring engine —
+ * always accurate to the ball, overs from legal deliveries only.
  */
 async function getScorecard(matchId, inningsNumber = null) {
   const inningsFilter = inningsNumber
@@ -136,20 +140,46 @@ async function getScorecard(matchId, inningsNumber = null) {
     : {};
   const balls = await prisma.ball.findMany({ where: { matchId, ...inningsFilter } });
 
-  const runs = balls.reduce((sum, b) => sum + b.runs + b.extras, 0);
-  const wickets = balls.filter((b) => b.isWicket).length;
-  const legalBalls = balls.filter((b) => b.isLegal).length;
-  const overs = `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
-  const runRate = legalBalls > 0 ? Number(((runs / legalBalls) * 6).toFixed(2)) : 0;
-
   return {
-    runs,
-    wickets,
-    overs,
-    legalBalls,
-    runRate,
+    ...scoring.computeScorecard(balls),
     innings: inningsNumber ?? undefined,
   };
+}
+
+/**
+ * Full player statistics for a match (optionally one innings):
+ * batting card + bowling card with player names attached.
+ */
+async function getPlayerStats(matchId, inningsNumber = null) {
+  const inningsFilter = inningsNumber
+    ? { innings: { number: inningsNumber } }
+    : {};
+  const balls = await prisma.ball.findMany({
+    where: { matchId, ...inningsFilter },
+    orderBy: { seq: 'asc' },
+  });
+
+  const playerIds = new Set();
+  balls.forEach((b) => {
+    playerIds.add(b.batsmanId);
+    playerIds.add(b.bowlerId);
+  });
+  const players = await prisma.player.findMany({
+    where: { id: { in: [...playerIds] } },
+    select: { id: true, name: true },
+  });
+  const nameById = Object.fromEntries(players.map((p) => [p.id, p.name]));
+
+  const batting = scoring
+    .computeBattingStats(balls)
+    .map((s) => ({ ...s, name: nameById[s.batsmanId] ?? 'Unknown' }))
+    .sort((a, b) => b.runs - a.runs);
+  const bowling = scoring
+    .computeBowlingStats(balls)
+    .map((s) => ({ ...s, name: nameById[s.bowlerId] ?? 'Unknown' }))
+    .sort((a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded);
+
+  return { batting, bowling };
 }
 
 module.exports = {
@@ -157,6 +187,7 @@ module.exports = {
   getBallsSince,
   getLatestBall,
   getScorecard,
+  getPlayerStats,
   getNextSeq,
   saveCommentary,
 };

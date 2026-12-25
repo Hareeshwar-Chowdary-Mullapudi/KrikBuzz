@@ -18,6 +18,7 @@ const router = Router();
 router.get('/', matchController.listMatches);
 router.get('/:id', matchController.getMatch);
 router.get('/:id/balls', matchController.getBalls);
+router.get('/:id/scorecard', matchController.getScorecard);
 
 // Predictions & leaderboard
 router.post(
