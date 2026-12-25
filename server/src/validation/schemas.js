@@ -66,6 +66,18 @@ const simulateSchema = z
       .enum(['BOWLED', 'CAUGHT', 'LBW', 'RUN_OUT', 'STUMPED', 'HIT_WICKET'])
       .nullable()
       .optional(),
+    // Optional delivery/shot attributes commentary may describe.
+    meta: z
+      .object({
+        line: z.string().max(80).optional(),
+        length: z.string().max(80).optional(),
+        movement: z.string().max(80).optional(),
+        bounce: z.string().max(80).optional(),
+        shot: z.string().max(80).optional(),
+        note: z.string().max(80).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

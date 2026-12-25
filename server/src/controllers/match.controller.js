@@ -2,6 +2,7 @@ const matchService = require('../services/match.service');
 const ballService = require('../services/ball.service');
 const predictionService = require('../services/prediction.service');
 const aiService = require('../services/ai.service');
+const env = require('../config/env');
 const prisma = require('../config/prisma');
 
 async function listMatches(req, res, next) {
@@ -16,9 +17,19 @@ async function listMatches(req, res, next) {
 async function getMatch(req, res, next) {
   try {
     const match = await matchService.getMatch(req.params.id);
-    const cycleStartSeq = await ballService.getCycleStartSeq(match.id);
-    const scorecard = await ballService.getScorecard(match.id, null, cycleStartSeq);
-    res.json({ match, scorecard });
+    // Current innings only — never an aggregate of both innings.
+    const scorecard = await ballService.getLiveSummary(match.id);
+    // Chase context for the scoreboard (null outside a simulated chase).
+    const simState = await prisma.simulatorState.findUnique({
+      where: { matchId: match.id },
+      select: { target: true },
+    });
+    res.json({
+      match,
+      scorecard,
+      target: scorecard.innings === 2 ? (simState?.target ?? null) : null,
+      maxOvers: env.maxOvers,
+    });
   } catch (err) {
     next(err);
   }
@@ -88,6 +99,7 @@ async function simulateBall(req, res, next) {
       isLegal: req.body.isLegal ?? true,
       isWicket: req.body.isWicket ?? false,
       wicketKind: req.body.wicketKind ?? null,
+      meta: req.body.meta ?? null,
     });
     hub.broadcastBall(match.id, stored);
     // AI commentary runs async — the HTTP response must not wait for it.

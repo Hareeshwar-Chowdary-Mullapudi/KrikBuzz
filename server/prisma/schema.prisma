@@ -20,7 +20,7 @@ enum MatchStatus {
   UPCOMING
   LIVE
   INNINGS_BREAK
-  FINISHED
+  COMPLETED
 }
 
 enum PlayerRole {
@@ -107,6 +107,7 @@ model Match {
   name           String?
   venue          String?
   status         MatchStatus    @default(LIVE)
+  result         String? // e.g. "Australia won by 4 wickets" — set when COMPLETED, cleared on a new cycle
   teamAId        String
   teamA          Team           @relation("TeamA", fields: [teamAId], references: [id])
   teamBId        String
@@ -169,6 +170,9 @@ model Ball {
   isLegal     Boolean     @default(true) // wides/no-balls don't count toward the over
   isWicket    Boolean     @default(false)
   wicketKind  WicketKind?
+  // Delivery/shot attributes generated with the ball (line, length, movement,
+  // shot) — the only source commentary may describe. Null for manual balls.
+  meta        Json?
   createdAt   DateTime    @default(now())
   commentary  Commentary?
 

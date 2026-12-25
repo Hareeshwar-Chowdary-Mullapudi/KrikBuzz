@@ -66,22 +66,37 @@ function BowlingCard({ rows }) {
   )
 }
 
-/** Full scorecard — batting + bowling cards per innings, refreshed live. */
+function inningsTotal(data) {
+  if (!data?.scorecard || data.scorecard.legalBalls === 0) return null
+  return `${data.scorecard.runs}/${data.scorecard.wickets} (${data.scorecard.overs} ov)`
+}
+
+/**
+ * Full scorecard — both innings kept strictly separate (tabs + summary),
+ * with target / runs required shown while the chase is on.
+ */
 export default function ScorecardPage() {
   const { id } = useParams()
+  const [matchInfo, setMatchInfo] = useState(null)
   const [innings, setInnings] = useState(1)
-  const [data, setData] = useState(null)
+  const [cards, setCards] = useState({ 1: null, 2: null })
   const [error, setError] = useState(null)
 
-  const load = useCallback(() => {
+  useEffect(() => {
     api
-      .getScorecard(id, innings)
-      .then(setData)
+      .getMatch(id)
+      .then(setMatchInfo)
       .catch((err) => setError(err.message))
-  }, [id, innings])
+  }, [id])
+
+  const load = useCallback(() => {
+    // Fetch both innings together so switching tabs never flashes empty data.
+    Promise.all([api.getScorecard(id, 1), api.getScorecard(id, 2)])
+      .then(([one, two]) => setCards({ 1: one, 2: two }))
+      .catch((err) => setError(err.message))
+  }, [id])
 
   useEffect(() => {
-    setData(null)
     load()
     const timer = setInterval(load, REFRESH_MS)
     return () => clearInterval(timer)
@@ -89,7 +104,23 @@ export default function ScorecardPage() {
 
   if (error) return <ErrorState message={error} />
 
-  const card = data?.scorecard
+  const data = cards[innings]
+  const target = matchInfo?.target
+  const maxOvers = matchInfo?.maxOvers ?? 20
+  const chase = cards[2]?.scorecard
+  const completed = matchInfo?.match?.status === 'COMPLETED' && matchInfo.match.result
+  // Only while the chase is genuinely alive — never on a completed match,
+  // never "needed off 0 balls".
+  const chaseOn =
+    !completed &&
+    target != null &&
+    chase &&
+    chase.legalBalls > 0 &&
+    chase.legalBalls < maxOvers * 6 &&
+    chase.runs < target &&
+    chase.wickets < 10
+  const runsRequired = chaseOn ? target - chase.runs : null
+  const ballsLeft = chaseOn ? maxOvers * 6 - chase.legalBalls : null
 
   return (
     <div className="space-y-4">
@@ -116,26 +147,59 @@ export default function ScorecardPage() {
         </div>
       </div>
 
+      {/* Both innings, always separate. */}
+      <div className="grid grid-cols-2 gap-2 text-sm">
+        {[1, 2].map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => setInnings(n)}
+            className={`rounded-xl border p-3 text-left ${
+              innings === n ? 'border-emerald-700 bg-emerald-950/30' : 'border-zinc-800'
+            }`}
+          >
+            <span className="block text-xs text-zinc-500">
+              Innings {n}
+              {matchInfo ? ` — ${n === 1 ? matchInfo.match.teamA : matchInfo.match.teamB}` : ''}
+            </span>
+            <span className="mt-0.5 block font-semibold text-zinc-100">
+              {inningsTotal(cards[n]) ?? 'Yet to bat'}
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {chaseOn && (
+        <p role="status" className="rounded-xl border border-emerald-900 bg-emerald-950/30 px-4 py-2 text-sm text-emerald-200">
+          Target {target} — need {runsRequired} runs off {ballsLeft} balls
+          {ballsLeft > 0 && ` (req. rate ${((runsRequired / ballsLeft) * 6).toFixed(2)})`}
+        </p>
+      )}
+
+      {completed && (
+        <p
+          role="status"
+          className="rounded-xl border border-emerald-700 bg-emerald-950/50 px-4 py-2 text-sm font-semibold text-emerald-200"
+        >
+          MATCH COMPLETED — {matchInfo.match.result}
+        </p>
+      )}
+
       {!data ? (
         <Loading label="Loading scorecard…" />
       ) : (
         <>
-          <p className="rounded-xl border border-zinc-800 p-4 text-sm">
-            <span className="text-xl font-bold text-zinc-100">
-              {card.runs}/{card.wickets}
-            </span>
-            <span className="ml-3 text-zinc-400">
-              Overs {card.overs} · CRR {card.runRate}
-            </span>
-          </p>
-
           <section aria-label="Batting" className="rounded-xl border border-zinc-800 p-4">
-            <h2 className="mb-2 text-sm font-semibold text-zinc-300">Batting</h2>
+            <h2 className="mb-2 text-sm font-semibold text-zinc-300">
+              Batting — Innings {innings}
+            </h2>
             <BattingCard rows={data.batting} />
           </section>
 
           <section aria-label="Bowling" className="rounded-xl border border-zinc-800 p-4">
-            <h2 className="mb-2 text-sm font-semibold text-zinc-300">Bowling</h2>
+            <h2 className="mb-2 text-sm font-semibold text-zinc-300">
+              Bowling — Innings {innings}
+            </h2>
             <BowlingCard rows={data.bowling} />
           </section>
         </>

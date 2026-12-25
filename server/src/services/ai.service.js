@@ -1,4 +1,5 @@
 const env = require('../config/env');
+const prisma = require('../config/prisma');
 const ballService = require('./ball.service');
 
 /**
@@ -67,23 +68,103 @@ function parseJsonObject(text) {
   return JSON.parse(match[0]);
 }
 
-/** Deterministic one-liner — always available, used when Groq is unset or fails. */
+/**
+ * Match situation at the moment of a delivery — score, overs and chase
+ * math from verified DB data, so commentary can be specific, not generic.
+ */
+async function buildSituation(matchId) {
+  const summary = await ballService.getLiveSummary(matchId);
+  const sim = await prisma.simulatorState.findUnique({
+    where: { matchId },
+    select: { target: true },
+  });
+  const target = summary.innings === 2 ? (sim?.target ?? null) : null;
+  const ballsLeft = target != null ? Math.max(env.maxOvers * 6 - summary.legalBalls, 0) : null;
+  return {
+    innings: summary.innings,
+    score: `${summary.runs}/${summary.wickets}`,
+    overs: summary.overs,
+    target,
+    runsRequired: target != null ? Math.max(target - summary.runs, 0) : null,
+    ballsLeft,
+  };
+}
+
+/**
+ * Deterministic broadcast-style one-liner. Describes ONLY the attributes in
+ * ball.meta (generated with the delivery) — never invents swing, shots or
+ * direction. No full-score repetition: the score lives on the scoreboard and
+ * in the end-of-over summary. Templates are rotated by seq for variety.
+ */
 function fallbackCommentary(ball) {
-  if (ball.isWicket) return `${ball.bowler} strikes — ${ball.batsman} departs (${(ball.wicketKind || '').toLowerCase()})!`;
-  if (ball.runs === 6) return `${ball.batsman} launches ${ball.bowler} for SIX!`;
-  if (ball.runs === 4) return `Crunched away by ${ball.batsman} — four runs.`;
-  if (ball.extraType === 'WIDE') return `${ball.bowler} strays down the leg side, wide called.`;
-  if (ball.extraType === 'NO_BALL') return `No ball called — ${ball.bowler} oversteps, free hit coming.`;
-  if (ball.runs === 0) return `Dot ball. ${ball.bowler} keeps the pressure on.`;
-  return `${ball.batsman} works it away for ${ball.runs}.`;
+  const m = ball.meta || {};
+  const v = ball.seq % 3; // cheap deterministic variety
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+  const delivery = [m.line, m.length, m.movement].filter(Boolean).join(', ');
+  const where = delivery ? `${delivery} from ${ball.bowler}` : `${ball.bowler}`;
+
+  if (ball.isWicket) {
+    const how = m.shot ? ` — ${m.shot}` : '';
+    const tail = m.note ? `, ${m.note}` : '';
+    return [
+      `${ball.bowler} strikes! ${where},${how} and ${ball.batsman} has to go (${(ball.wicketKind || '').toLowerCase()})${tail}.`,
+      `Gone! ${where} does for ${ball.batsman}${how} (${(ball.wicketKind || '').toLowerCase()})${tail}.`,
+      `Wicket! ${ball.batsman} departs (${(ball.wicketKind || '').toLowerCase()})${how} — ${ball.bowler} is delighted${tail}.`,
+    ][v];
+  }
+  if (ball.extraType === 'WIDE') {
+    return m.line
+      ? `${ball.bowler} sprays it ${m.line} — wide called, the ball doesn't count.`
+      : `${ball.bowler} loses his line — wide called.`;
+  }
+  if (ball.extraType === 'NO_BALL') {
+    const bat = m.shot ? ` ${ball.batsman} gets ${ball.runs} with a ${m.shot}, and` : '';
+    return `${ball.bowler} oversteps — no ball!${bat} a free hit is coming.`;
+  }
+  if (ball.extraType === 'BYE' || ball.extraType === 'LEG_BYE') {
+    return `${where} — it beats everyone and they scamper through for ${ball.extras} ${(ball.extraType || '').toLowerCase().replace('_', ' ')}${ball.extras > 1 ? 's' : ''}.`;
+  }
+  if (ball.runs === 6) {
+    return m.shot
+      ? [
+          `SIX! ${where}, and ${ball.batsman} has ${m.shot} — that's huge!`,
+          `Maximum! ${ball.batsman} climbs into ${ball.bowler}, ${m.shot} for six.`,
+          `Into the stands! ${where}, ${m.shot} — ${ball.batsman} picked the bones out of that.`,
+        ][v]
+      : `${ball.batsman} launches ${ball.bowler} for SIX!`;
+  }
+  if (ball.runs === 4) {
+    return m.shot
+      ? [
+          `FOUR! ${where}, ${m.shot} by ${ball.batsman} — glorious.`,
+          `Cracking shot! ${ball.batsman} ${m.shot}, and it races away to the rope.`,
+          `Boundary! ${where} and ${ball.batsman} ${m.shot} — no need to run for those.`,
+        ][v]
+      : `Crunched away by ${ball.batsman} — four runs off ${ball.bowler}.`;
+  }
+  if (ball.runs > 0) {
+    return m.shot
+      ? cap(`${where}, ${m.shot} — ${ball.batsman} collects ${ball.runs}.`)
+      : `${ball.batsman} works ${ball.bowler} away for ${ball.runs}.`;
+  }
+  return m.shot
+    ? cap(
+        [
+          `${where}, ${m.shot} — no run.`,
+          `dot ball. ${where} — ${ball.batsman} ${m.shot}.`,
+          `${ball.bowler} keeps it tight: ${delivery || 'good stuff'}, ${m.shot}, nothing doing.`,
+        ][v],
+      )
+    : `Dot ball. ${ball.bowler} keeps the pressure on.`;
 }
 
 /**
  * One line of commentary for a ball, generated from the actual delivery
- * data only. Groq failure/timeout falls back to the deterministic line so
- * commentary is never missing.
+ * data and the verified match situation only. Groq failure/timeout falls
+ * back to the deterministic line so commentary is never missing.
  */
-async function commentateBall(ball) {
+async function commentateBall(ball, situation = null) {
   if (isConfigured() && env.llm.provider === 'groq') {
     try {
       const line = await callGroq(
@@ -91,9 +172,12 @@ async function commentateBall(ball) {
           {
             role: 'system',
             content:
-              'You are a cricket commentator. Write ONE short line (max 18 words) of lively ' +
-              'commentary for the delivery described as JSON. Use only the given facts — ' +
-              'never invent scores, player names, or match context. No hashtags, no emojis.',
+              'You are a TV cricket commentator. Write ONE vivid line (max 22 words) for the ' +
+              'delivery described as JSON. Describe the bowling line/length/movement and the ' +
+              'shot using ONLY the provided meta attributes — if a detail is not in the data, ' +
+              'do not mention it. Do NOT quote the full match score; reference the situation ' +
+              '(chase pressure, milestone) only when it truly adds meaning. Vary your phrasing. ' +
+              'No hashtags, no emojis.',
           },
           {
             role: 'user',
@@ -105,10 +189,12 @@ async function commentateBall(ball) {
               extras: ball.extras,
               extraType: ball.extraType,
               wicket: ball.isWicket ? ball.wicketKind : null,
+              delivery: ball.meta ?? null,
+              situation,
             }),
           },
         ],
-        { maxTokens: 48 },
+        { maxTokens: 60 },
       );
       const oneLine = line.split('\n').find((l) => l.trim())?.trim();
       if (oneLine) return oneLine;
@@ -120,13 +206,14 @@ async function commentateBall(ball) {
 }
 
 /**
- * Fire-and-forget commentary pipeline: generate -> persist -> broadcast.
- * MUST never be awaited in the ball hot path — AI latency or failure must
- * not delay the scoreboard, the WebSocket fan-out, or the simulator.
+ * Fire-and-forget commentary pipeline: situation -> generate -> persist ->
+ * broadcast. MUST never be awaited in the ball hot path — AI latency or
+ * failure must not delay the scoreboard, the WebSocket fan-out, or the simulator.
  */
 function commentateAndBroadcast(hub, matchId, ball) {
   (async () => {
-    const text = await commentateBall(ball);
+    const situation = await buildSituation(matchId).catch(() => null);
+    const text = await commentateBall(ball, situation);
     await ballService.saveCommentary(ball.id, text, isConfigured() ? env.llm.provider : 'fallback');
     hub.broadcastEvent(matchId, { type: 'commentary', seq: ball.seq, ballId: ball.id, text });
   })().catch((err) => console.error('[ai] commentary pipeline failed:', err.message));

@@ -65,7 +65,7 @@ async function main() {
     matchId: MATCH_ID,
     intervalMs: 30,
     inningsBreakMs: 150,
-    cycleBreakMs: 200,
+    cycleBreakMs: 1500, // wide window so completed-state assertions run mid-break
     staleMs: 1000,
   };
 
@@ -74,8 +74,9 @@ async function main() {
   check('start: first instance starts', (await sim.start(hub)) === true);
   check('start: duplicate start in same process rejected', (await sim.start(hub)) === false);
 
-  const sim2 = createSimulator({ ...opts, ownerId: 'rival-instance' });
-  check('start: second process cannot claim a leased match', (await sim2.start(hub)) === false);
+  // NOTE: the rival-instance check lives further down — its claim retries
+  // take seconds, and the completed-state assertions below must run inside
+  // the first cycle break.
 
   // --- Full match flow ---------------------------------------------------------
   const result = await waitFor('match result', () =>
@@ -93,16 +94,57 @@ async function main() {
   check('result: outcome consistent with chase figures', result.result.includes(expected),
     `"${result.result}" vs chase ${chase.runs}/${chase.wickets}, target ${result.target}`);
 
+  // --- Completed-match state (asserted during the cycle break) ------------------
+  const finishedMatch = await prisma.match.findUnique({ where: { id: MATCH_ID } });
+  check('completion: match status is COMPLETED', finishedMatch.status === 'COMPLETED',
+    `status ${finishedMatch.status}`);
+  check('completion: result persisted on the match row', finishedMatch.result === result.result,
+    `db "${finishedMatch.result}" vs event "${result.result}"`);
+
+  const pausedState = await prisma.simulatorState.findUnique({ where: { matchId: MATCH_ID } });
+  check('completion: simulator state PAUSED (blocks further balls)', pausedState.status === 'PAUSED',
+    `state ${pausedState.status}`);
+
+  const ballsAfterEnd = await prisma.ball.count({
+    where: { matchId: MATCH_ID, seq: { gt: result.lastSeq } },
+  });
+  check('completion: no balls generated after the match ended', ballsAfterEnd === 0,
+    `${ballsAfterEnd} balls after seq ${result.lastSeq}`);
+
+  check('result: event carries both innings + maxOvers',
+    Boolean(result.innings1) && typeof result.maxOvers === 'number'
+      && result.innings1.runs === inningsBreak.innings1.runs
+      && result.innings1.wickets === inningsBreak.innings1.wickets,
+    JSON.stringify({ innings1: result.innings1, maxOvers: result.maxOvers }));
+
+  // Result text shape: "X won by N wickets" / "X won by N runs" / tie.
+  check('result: text names a winner and a margin (or a tie)',
+    /won by \d+ (wickets|runs)$/.test(result.result) || /tied/i.test(result.result),
+    `"${result.result}"`);
+
   // --- New cycle: seq must NOT reset --------------------------------------------
-  // Wait for the automatic cycle transition, then freeze the simulator so
+  // Wait for the automatic cycle transition (asserted immediately, while the
+  // cleared state is deterministic), then later freeze the simulator so
   // nothing races the remaining assertions.
   const stateCycle2 = await waitFor('next cycle to start', async () => {
     const s = await prisma.simulatorState.findUnique({ where: { matchId: MATCH_ID } });
     return s.cycle > result.cycle ? s : null;
   });
-  await sim.stop();
   check('cycle: new cycle started automatically', stateCycle2.cycle > result.cycle,
     `cycle ${stateCycle2.cycle} after result.cycle ${result.cycle}`);
+
+  // The new cycle must reset the completed state.
+  const cycle2Match = await prisma.match.findUnique({ where: { id: MATCH_ID } });
+  check('cycle: new cycle clears result and returns to LIVE',
+    cycle2Match.status === 'LIVE' && cycle2Match.result === null,
+    `status ${cycle2Match.status}, result "${cycle2Match.result}"`);
+
+  // --- Rival instance cannot steal the match (slow: claim retries) --------------
+  const sim2 = createSimulator({ ...opts, ownerId: 'rival-instance' });
+  check('start: second process cannot claim a leased match', (await sim2.start(hub)) === false);
+
+  // Freeze play: no more balls, no more cycle transitions.
+  await sim.stop();
 
   const stableBalls = await prisma.ball.findMany({
     where: { matchId: MATCH_ID },
@@ -163,6 +205,7 @@ async function main() {
   await sim3.stop();
 
   // --- Cleanup ---------------------------------------------------------------------
+  await prisma.simulatorState.deleteMany({ where: { matchId: MATCH_ID } });
   await prisma.match.delete({ where: { id: MATCH_ID } });
   console.log(`\n${passed} checks passed${process.exitCode ? ' (with failures)' : ''}`);
 }

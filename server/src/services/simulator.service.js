@@ -22,7 +22,7 @@ const scoring = require('./scoring.service');
  *    process resumes exactly where the last one stopped
  */
 
-const MAX_OVERS = parseInt(process.env.SIM_MAX_OVERS || '20', 10);
+const MAX_OVERS = env.maxOvers;
 const WICKETS_PER_SIDE = 10;
 
 // Weighted outcomes: [runs, weight]
@@ -75,7 +75,87 @@ function cycleScorecard(matchId, inningsNumber, state) {
 // Delivery generation — every combination valid under scoring.validateDelivery
 // ---------------------------------------------------------------------------
 
-function generateBall(state) {
+/**
+ * Delivery/shot metadata for commentary (M6): line, length, movement, bounce
+ * and shot — always CONSISTENT with the outcome, so the AI describes real
+ * attributes instead of inventing them. Manual balls have no meta (null),
+ * and commentary must then stay generic.
+ */
+function metaFor(ball) {
+  if (ball.extraType === 'WIDE') {
+    return { line: pick(['down the leg side', 'wide outside off stump']), length: 'full' };
+  }
+  if (ball.extraType === 'NO_BALL') {
+    const meta = { length: 'overstepped the crease' };
+    if (ball.runs >= 4) meta.shot = ball.runs === 6 ? 'lofted over extra cover' : 'slashed past point';
+    else if (ball.runs > 0) meta.shot = 'worked into the leg side';
+    return meta;
+  }
+  if (ball.extraType === 'BYE' || ball.extraType === 'LEG_BYE') {
+    return {
+      length: pick(['good length', 'back of a length']),
+      movement: pick(['beats the bat', 'jags away late']),
+    };
+  }
+  if (ball.isWicket) {
+    switch (ball.wicketKind) {
+      case 'BOWLED':
+        return pick([
+          { length: 'yorker', movement: 'tails in late', shot: 'plays all around it' },
+          { length: 'good length', movement: 'seams back off the pitch', shot: 'plays across the line' },
+        ]);
+      case 'CAUGHT':
+        return pick([
+          { length: 'short', bounce: 'extra bounce', shot: 'top-edged pull' },
+          { line: 'wide outside off', length: 'full', shot: 'mistimed lofted drive' },
+          { length: 'good length', bounce: 'steeper than expected', shot: 'feathered through to the keeper' },
+        ]);
+      case 'LBW':
+        return { length: 'full', movement: 'swings back in', shot: 'trapped on the crease' };
+      case 'RUN_OUT':
+        return { shot: 'pushed straight to mid-off', note: 'direct hit' };
+      case 'STUMPED':
+        return { length: 'flighted', movement: 'drifts past the outside edge', shot: 'charges down the track' };
+      case 'HIT_WICKET':
+        return { length: 'short', shot: 'goes too deep in the crease' };
+      default:
+        return { length: 'good length' };
+    }
+  }
+  if (ball.runs === 6) {
+    return pick([
+      { length: 'full', line: 'on the stumps', shot: 'lofted straight down the ground' },
+      { length: 'short', shot: 'pulled over deep midwicket' },
+      { length: 'full', line: 'on leg stump', shot: 'swept over square leg' },
+    ]);
+  }
+  if (ball.runs === 4) {
+    return pick([
+      { line: 'full and wide outside off', shot: 'creamed through the covers' },
+      { length: 'short and wide', shot: 'cut fiercely behind point' },
+      { length: 'short', shot: 'pulled in front of square' },
+      { line: 'full on the pads', shot: 'flicked down to fine leg' },
+      { length: 'overpitched', shot: 'driven straight back past the bowler' },
+    ]);
+  }
+  if (ball.runs > 0) {
+    return pick([
+      { length: 'good length', shot: 'nudged into the leg side' },
+      { line: 'outside off', shot: 'pushed into the cover gap' },
+      { length: 'full', shot: 'driven down to long-off' },
+      { line: 'on the pads', shot: 'glanced off the hips' },
+    ]);
+  }
+  // Dot ball
+  return pick([
+    { length: 'good length', line: 'on off stump', shot: 'defended solidly' },
+    { length: 'good length', movement: 'shapes away late', shot: 'beaten on the outside edge' },
+    { line: 'wide outside off', shot: 'left alone watchfully' },
+    { length: 'back of a length', bounce: 'a touch extra', shot: 'fended back down the pitch' },
+  ]);
+}
+
+function buildOutcome(state) {
   const base = {
     inningsNumber: state.currentInnings,
     overNumber: state.currentOver,
@@ -143,6 +223,12 @@ function generateBall(state) {
     isLegal: true,
     isWicket: false,
   };
+}
+
+/** Generate a delivery plus the metadata commentary is allowed to describe. */
+function generateBall(state) {
+  const ball = buildOutcome(state);
+  return { ...ball, meta: metaFor(ball) };
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +300,7 @@ function createSimulator(options = {}) {
   const ownerId = options.ownerId || crypto.randomUUID();
 
   let timer = null;
+  let hbTimer = null;
   let ticking = false;
   const pendingTimeouts = new Set();
 
@@ -277,7 +364,7 @@ function createSimulator(options = {}) {
       target: null,
       startedAt: new Date(),
     };
-    await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
+    await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE', result: null } });
     await saveState(patch);
     console.log(`[simulator] match "${matchId}" cycle ${patch.cycle} started (seq continues from ${state.lastSeq})`);
   }
@@ -293,14 +380,20 @@ function createSimulator(options = {}) {
       result = `${match.teamA.name} won by ${target - 1 - chaseCard.runs} runs`;
     }
 
-    await prisma.match.update({ where: { id: matchId }, data: { status: 'FINISHED' } });
-    await saveState({ status: 'PAUSED' });
+    // Both innings' final figures, so clients can show the completed
+    // scoreboard without a refetch.
+    const firstCard = await cycleScorecard(matchId, 1, state);
+
+    await prisma.match.update({ where: { id: matchId }, data: { status: 'COMPLETED', result } });
+    await saveState({ status: 'PAUSED' }); // PAUSED blocks tick() — no balls after completion
     hub.broadcastEvent(matchId, {
       type: 'match_result',
       result,
       cycle: state.cycle,
       target,
+      maxOvers: MAX_OVERS,
       lastSeq: state.lastSeq, // seq of the final ball of this cycle
+      innings1: { runs: firstCard.runs, wickets: firstCard.wickets, overs: firstCard.overs },
       chase: { runs: chaseCard.runs, wickets: chaseCard.wickets, overs: chaseCard.overs },
     });
     console.log(`[simulator] match "${matchId}" finished: ${result}`);
@@ -321,6 +414,7 @@ function createSimulator(options = {}) {
     hub.broadcastEvent(matchId, {
       type: 'innings_break',
       target,
+      maxOvers: MAX_OVERS,
       innings1: { runs: card.runs, wickets: card.wickets, overs: card.overs },
     });
     console.log(`[simulator] innings break — ${match.teamA.name} ${card.runs}/${card.wickets}, target ${target}`);
@@ -416,8 +510,8 @@ function createSimulator(options = {}) {
         console.log(`[simulator] recovering innings break — starting innings 2 (target ${state.target})`);
         await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
         await saveState({ ...inningsStartPatch(match, 2), status: 'RUNNING' });
-      } else if (match.status === 'FINISHED') {
-        console.log('[simulator] recovering finished match — starting new cycle');
+      } else if (match.status === 'COMPLETED') {
+        console.log('[simulator] recovering completed match — starting new cycle');
         await startNewCycle(hub, match, state);
       } else {
         await saveState({ status: 'RUNNING' });
@@ -426,14 +520,24 @@ function createSimulator(options = {}) {
 
     console.log(`[simulator] running match "${matchId}", one ball every ${intervalMs}ms (owner ${ownerId.slice(0, 8)})`);
     timer = setInterval(() => tick(hub), intervalMs);
+    // Keep the lease fresh through innings/cycle breaks — ticks (and their
+    // heartbeats) pause during breaks, so without this a rival instance
+    // could claim the match mid-break once the heartbeat went stale.
+    hbTimer = setInterval(() => heartbeat(), Math.max(500, Math.floor(staleMs / 3)));
     return true;
   }
 
   async function stop() {
     if (timer) clearInterval(timer);
     timer = null;
+    if (hbTimer) clearInterval(hbTimer);
+    hbTimer = null;
     for (const handle of pendingTimeouts) clearTimeout(handle);
     pendingTimeouts.clear();
+    // An in-flight tick must finish before we release the lease — otherwise
+    // its saveState (e.g. an innings-break PAUSED) lands after our STOPPED
+    // and clobbers it.
+    while (ticking) await new Promise((r) => setTimeout(r, 20));
     await prisma.simulatorState
       .updateMany({ where: { matchId, ownerId }, data: { status: 'STOPPED', ownerId: null } })
       .catch(() => {});

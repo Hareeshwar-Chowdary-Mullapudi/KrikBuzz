@@ -23,6 +23,7 @@ module.exports = {
   simulatorEnabled: (process.env.SIMULATOR_ENABLED || 'true') === 'true',
   simulatorIntervalMs: parseInt(process.env.SIMULATOR_INTERVAL_MS || '3000', 10),
   demoMatchId: process.env.DEMO_MATCH_ID || 'demo',
+  maxOvers: parseInt(process.env.SIM_MAX_OVERS || '20', 10),
   // LLM provider config (filled in when AI features are built)
   llm: {
     provider: process.env.LLM_PROVIDER || '', // gemini | groq | openrouter

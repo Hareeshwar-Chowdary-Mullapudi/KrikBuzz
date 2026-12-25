@@ -65,7 +65,9 @@ async function ensureOver(tx, inningsId, number, bowlerId) {
 /**
  * Persist a ball with the next sequence number.
  * data: { inningsNumber, overNumber, ballInOver, batsmanId, bowlerId, runs,
- *         extras, extraType, isLegal, isWicket, wicketKind }
+ *         extras, extraType, isLegal, isWicket, wicketKind, meta? }
+ * `meta` carries delivery/shot attributes (line, length, movement, shot) —
+ * the only source commentary may describe. Null for manual balls.
  * Returns the stored ball (flattened).
  */
 async function recordBall(matchId, data) {
@@ -95,6 +97,7 @@ async function recordBall(matchId, data) {
         isLegal: data.isLegal ?? scoring.defaultIsLegal(data.extraType ?? null),
         isWicket: data.isWicket ?? false,
         wicketKind: data.wicketKind ?? null,
+        meta: data.meta ?? null,
       },
       include: ballInclude,
     });
@@ -159,6 +162,23 @@ async function getScorecard(matchId, inningsNumber = null, sinceSeq = 0) {
 }
 
 /**
+ * Live summary for display: the scorecard of the CURRENT innings only
+ * (never both innings aggregated), scoped to the current demo cycle.
+ * Returns { innings, ...scorecard } — innings defaults to 1 before play.
+ */
+async function getLiveSummary(matchId) {
+  const cycleStartSeq = await getCycleStartSeq(matchId);
+  const latest = await prisma.ball.findFirst({
+    where: { matchId, seq: { gt: cycleStartSeq } },
+    orderBy: { seq: 'desc' },
+    select: { innings: { select: { number: true } } },
+  });
+  const innings = latest?.innings?.number ?? 1;
+  const scorecard = await getScorecard(matchId, innings, cycleStartSeq);
+  return { innings, ...scorecard };
+}
+
+/**
  * Full player statistics for a match (optionally one innings):
  * batting card + bowling card with player names attached.
  * `sinceSeq` scopes it to the current demo cycle (like getScorecard).
@@ -200,6 +220,7 @@ module.exports = {
   getBallsSince,
   getLatestBall,
   getScorecard,
+  getLiveSummary,
   getCycleStartSeq,
   getPlayerStats,
   getNextSeq,
