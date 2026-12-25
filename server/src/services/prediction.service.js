@@ -3,8 +3,8 @@ const ballService = require('./ball.service');
 
 /**
  * Predictions (M4): fans pick a runs bucket for the next over before it
- * begins. One per fan per over, locked once the over starts.
- * Scoring: 10 pts exact bucket, 3 pts adjacent.
+ * begins. One per fan per over (enforced by a unique constraint), locked
+ * once the over starts. Scoring: 10 pts exact bucket, 3 pts adjacent.
  */
 
 const BUCKETS = ['0-5', '6-10', '11+'];
@@ -24,21 +24,25 @@ async function createPrediction(user, matchId, { innings, over, bucket }) {
   if (!BUCKETS.includes(bucket)) {
     throw Object.assign(new Error(`bucket must be one of: ${BUCKETS.join(', ')}`), { status: 400 });
   }
-  if (!Number.isInteger(innings) || !Number.isInteger(over) || innings < 1 || over < 1) {
-    throw Object.assign(new Error('innings and over must be positive integers'), { status: 400 });
+  if (!Number.isInteger(innings) || !Number.isInteger(over) || innings < 1 || innings > 2 || over < 1) {
+    throw Object.assign(new Error('innings (1-2) and over must be positive integers'), { status: 400 });
   }
 
   // Lock check: the over must not have started yet.
   const latest = await ballService.getLatestBall(matchId);
-  if (latest && (latest.innings > innings || (latest.innings === innings && latest.over >= over))) {
-    throw Object.assign(new Error('Predictions are locked — that over has already started'), {
-      status: 409,
-    });
+  if (latest) {
+    const latestInnings = latest.inningsNumber ?? latest.innings?.number;
+    const latestOver = latest.overNumber ?? latest.over?.number;
+    if (latestInnings > innings || (latestInnings === innings && latestOver >= over)) {
+      throw Object.assign(new Error('Predictions are locked — that over has already started'), {
+        status: 409,
+      });
+    }
   }
 
   try {
     return await prisma.prediction.create({
-      data: { userId: user.id, matchId, innings, over, bucket },
+      data: { userId: user.id, matchId, inningsNumber: innings, overNumber: over, bucket },
     });
   } catch (err) {
     if (err.code === 'P2002') {
@@ -49,12 +53,16 @@ async function createPrediction(user, matchId, { innings, over, bucket }) {
 }
 
 /** Called when an over completes to settle its predictions. */
-async function settleOver(matchId, innings, over) {
-  const balls = await prisma.ball.findMany({ where: { matchId, innings, over } });
+async function settleOver(matchId, inningsNumber, overNumber) {
+  const balls = await prisma.ball.findMany({
+    where: { matchId, innings: { number: inningsNumber }, over: { number: overNumber } },
+  });
   const runs = balls.reduce((sum, b) => sum + b.runs + b.extras, 0);
   const actual = bucketForRuns(runs);
 
-  const predictions = await prisma.prediction.findMany({ where: { matchId, innings, over } });
+  const predictions = await prisma.prediction.findMany({
+    where: { matchId, inningsNumber, overNumber },
+  });
   await Promise.all(
     predictions.map((p) =>
       prisma.prediction.update({

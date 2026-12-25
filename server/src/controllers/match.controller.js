@@ -1,5 +1,6 @@
 const matchService = require('../services/match.service');
 const ballService = require('../services/ball.service');
+const prisma = require('../config/prisma');
 
 async function listMatches(req, res, next) {
   try {
@@ -33,19 +34,35 @@ async function getBalls(req, res, next) {
 
 /**
  * POST /api/matches/:id/simulate — admin only.
- * Body: ball fields to inject (used by tests/ops; the auto simulator
- * runs separately via simulator.service).
+ * Body may specify inningsNumber/overNumber/ballInOver/runs/extras/etc.
+ * Batsman/bowler default to the current simulator state so ad-hoc balls
+ * slot into the live match sensibly.
  */
 async function simulateBall(req, res, next) {
   try {
     const hub = req.app.get('hub');
-    const match = await matchService.getMatch(req.params.id);
+    const match = await matchService.getMatchRaw(req.params.id);
+    const state = await prisma.simulatorState.findUnique({ where: { matchId: match.id } });
+    let { batsmanId, bowlerId } = req.body;
+    if (!batsmanId || !bowlerId) {
+      const battingTeamId = (req.body.inningsNumber ?? state?.currentInnings ?? 1) === 1
+        ? match.teamAId
+        : match.teamBId;
+      const bowlingTeamId = battingTeamId === match.teamAId ? match.teamBId : match.teamAId;
+      const [batsman, bowler] = await Promise.all([
+        prisma.player.findFirst({ where: { teamId: battingTeamId }, orderBy: { battingOrder: 'asc' } }),
+        prisma.player.findFirst({ where: { teamId: bowlingTeamId, role: { in: ['BOWLER', 'ALL_ROUNDER'] } } }),
+      ]);
+      batsmanId = batsmanId ?? state?.strikerId ?? batsman.id;
+      bowlerId = bowlerId ?? state?.bowlerId ?? bowler.id;
+    }
+
     const stored = await ballService.recordBall(match.id, {
-      innings: req.body.innings ?? 1,
-      over: req.body.over ?? 1,
-      ballInOver: req.body.ballInOver ?? 1,
-      batsman: req.body.batsman ?? 'Test Batter',
-      bowler: req.body.bowler ?? 'Test Bowler',
+      inningsNumber: req.body.inningsNumber ?? state?.currentInnings ?? 1,
+      overNumber: req.body.overNumber ?? state?.currentOver ?? 1,
+      ballInOver: req.body.ballInOver ?? state?.currentBall ?? 1,
+      batsmanId,
+      bowlerId,
       runs: req.body.runs ?? 0,
       extras: req.body.extras ?? 0,
       extraType: req.body.extraType ?? null,

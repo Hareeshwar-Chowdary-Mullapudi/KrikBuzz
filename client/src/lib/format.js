@@ -11,11 +11,12 @@ export function scorecardFromBalls(balls) {
 /** Short label for a ball, e.g. "4", "6", "W", "wd", "•". */
 export function ballLabel(ball) {
   if (ball.isWicket) return 'W'
-  if (ball.extraType === 'wide') return 'wd'
+  if (ball.extraType === 'WIDE') return 'wd'
+  if (ball.extraType === 'NO_BALL') return 'nb'
   if (ball.runs === 0) return '•'
   return String(ball.runs)
 }
 
 export function overLabel(ball) {
-  return `${ball.over - 1}.${ball.ballInOver}`
+  return `${ball.overNumber - 1}.${ball.ballInOver}`
 }

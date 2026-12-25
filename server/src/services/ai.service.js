@@ -23,10 +23,10 @@ async function commentateBall(ball) {
   if (isConfigured()) {
     // TODO(M6a): call provider with ball data only; fall back on failure.
   }
-  if (ball.isWicket) return `${ball.bowler} strikes — ${ball.batsman} departs (${ball.wicketKind})!`;
+  if (ball.isWicket) return `${ball.bowler} strikes — ${ball.batsman} departs (${(ball.wicketKind || '').toLowerCase()})!`;
   if (ball.runs === 6) return `${ball.batsman} launches ${ball.bowler} for SIX!`;
   if (ball.runs === 4) return `Crunched away by ${ball.batsman} — four runs.`;
-  if (ball.extraType === 'wide') return `${ball.bowler} strays down the leg side, wide called.`;
+  if (ball.extraType === 'WIDE') return `${ball.bowler} strays down the leg side, wide called.`;
   if (ball.runs === 0) return `Dot ball. ${ball.bowler} keeps the pressure on.`;
   return `${ball.batsman} works it away for ${ball.runs}.`;
 }

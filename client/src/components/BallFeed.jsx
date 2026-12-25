@@ -38,12 +38,14 @@ export default function BallFeed({ balls }) {
                 <span className="text-zinc-500">{overLabel(ball)}</span> {ball.bowler} to{' '}
                 {ball.batsman}
                 {ball.isWicket
-                  ? ` — OUT (${ball.wicketKind})`
+                  ? ` — OUT (${ball.wicketKind?.toLowerCase()})`
                   : ball.runs > 0
                     ? `, ${ball.runs} run${ball.runs > 1 ? 's' : ''}`
-                    : ball.extraType === 'wide'
+                    : ball.extraType === 'WIDE'
                       ? ', wide'
-                      : ', no run'}
+                      : ball.extraType === 'NO_BALL'
+                        ? ', no ball'
+                        : ', no run'}
               </p>
               {ball.commentary && <p className="truncate text-xs text-zinc-500">{ball.commentary}</p>}
             </div>
