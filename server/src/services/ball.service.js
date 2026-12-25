@@ -161,13 +161,14 @@ async function getScorecard(matchId, inningsNumber = null, sinceSeq = 0) {
 /**
  * Full player statistics for a match (optionally one innings):
  * batting card + bowling card with player names attached.
+ * `sinceSeq` scopes it to the current demo cycle (like getScorecard).
  */
-async function getPlayerStats(matchId, inningsNumber = null) {
+async function getPlayerStats(matchId, inningsNumber = null, sinceSeq = 0) {
   const inningsFilter = inningsNumber
     ? { innings: { number: inningsNumber } }
     : {};
   const balls = await prisma.ball.findMany({
-    where: { matchId, ...inningsFilter },
+    where: { matchId, seq: { gt: sinceSeq }, ...inningsFilter },
     orderBy: { seq: 'asc' },
   });
 

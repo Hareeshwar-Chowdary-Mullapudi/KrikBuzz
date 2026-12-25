@@ -3,6 +3,7 @@ import { scorecardFromBalls } from '../lib/format'
 /** Live scoreboard — derived from the ball feed, accurate to the ball. */
 export default function Scoreboard({ match, balls, status }) {
   const { runs, wickets, overs, runRate } = scorecardFromBalls(balls)
+  const innings = balls[balls.length - 1]?.inningsNumber ?? 1
 
   return (
     <section
@@ -40,7 +41,7 @@ export default function Scoreboard({ match, balls, status }) {
           <p>
             CRR <span className="font-semibold text-emerald-100">{runRate}</span>
           </p>
-          <p className="mt-1">Innings 1</p>
+          <p className="mt-1">Innings {innings}</p>
         </div>
       </div>
     </section>

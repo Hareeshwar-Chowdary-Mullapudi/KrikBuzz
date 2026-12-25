@@ -15,6 +15,11 @@ export default function Layout() {
             {user ? (
               <>
                 <span className="hidden text-zinc-400 sm:inline">Hi, {user.name}</span>
+                {user.role === 'ADMIN' && (
+                  <NavLink to="/admin" className="rounded-md px-3 py-1.5 hover:bg-zinc-800">
+                    Admin
+                  </NavLink>
+                )}
                 <button
                   type="button"
                   onClick={logout}

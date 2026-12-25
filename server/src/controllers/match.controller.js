@@ -1,6 +1,7 @@
 const matchService = require('../services/match.service');
 const ballService = require('../services/ball.service');
 const predictionService = require('../services/prediction.service');
+const aiService = require('../services/ai.service');
 const prisma = require('../config/prisma');
 
 async function listMatches(req, res, next) {
@@ -15,7 +16,8 @@ async function listMatches(req, res, next) {
 async function getMatch(req, res, next) {
   try {
     const match = await matchService.getMatch(req.params.id);
-    const scorecard = await ballService.getScorecard(match.id);
+    const cycleStartSeq = await ballService.getCycleStartSeq(match.id);
+    const scorecard = await ballService.getScorecard(match.id, null, cycleStartSeq);
     res.json({ match, scorecard });
   } catch (err) {
     next(err);
@@ -42,7 +44,7 @@ async function getScorecard(req, res, next) {
     const innings = req.query.innings ? parseInt(req.query.innings, 10) : null;
     const cycleStartSeq = await ballService.getCycleStartSeq(req.params.id);
     const scorecard = await ballService.getScorecard(req.params.id, innings, cycleStartSeq);
-    const stats = await ballService.getPlayerStats(req.params.id, innings);
+    const stats = await ballService.getPlayerStats(req.params.id, innings, cycleStartSeq);
     res.json({ scorecard, ...stats });
   } catch (err) {
     next(err);
@@ -88,6 +90,8 @@ async function simulateBall(req, res, next) {
       wicketKind: req.body.wicketKind ?? null,
     });
     hub.broadcastBall(match.id, stored);
+    // AI commentary runs async — the HTTP response must not wait for it.
+    aiService.commentateAndBroadcast(hub, match.id, stored);
     // Over complete? Settle its predictions and push the leaderboard (M4).
     const settled = await predictionService.settleOverIfComplete(match.id, stored);
     if (settled) {

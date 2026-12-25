@@ -97,13 +97,18 @@ function createHub() {
     }
 
     // Join immediately (so nothing is missed) but buffer live balls until
-    // the replay from PostgreSQL completes.
-    const state = { replaying: true, queue: [], lastSent: since };
+    // the replay from PostgreSQL completes. Replay starts at the current
+    // demo cycle — a fresh client (since=0) must not receive thousands of
+    // balls from finished cycles, and a client reconnecting from an old
+    // cycle should start the new one fresh.
+    const cycleStart = await ballService.getCycleStartSeq(matchId);
+    const effectiveSince = Math.max(since, cycleStart);
+    const state = { replaying: true, queue: [], lastSent: effectiveSince };
     join(matchId, ws, state);
 
     const client = clients.get(ws);
     try {
-      const missed = await ballService.getBallsSince(matchId, since);
+      const missed = await ballService.getBallsSince(matchId, effectiveSince);
       for (const ball of missed) {
         if (ball.seq > client.lastSent) {
           send(ws, { type: 'ball', seq: ball.seq, ball, replayed: true });

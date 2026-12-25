@@ -34,6 +34,11 @@ export function useMatchSocket(matchId) {
           })
         } else if (msg.type === 'chat') {
           setChat((prev) => [...prev.slice(-99), msg.message])
+        } else if (msg.type === 'commentary') {
+          // AI commentary arrives after the ball — attach it in place.
+          setBalls((prev) =>
+            prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: msg.text } : b)),
+          )
         } else if (msg.type === 'over_settled') {
           setOverSettled(msg)
         } else if (msg.type === 'innings_break' || msg.type === 'match_result') {

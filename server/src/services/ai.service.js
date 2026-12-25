@@ -67,49 +67,156 @@ function parseJsonObject(text) {
   return JSON.parse(match[0]);
 }
 
-/** One line of commentary for a ball. */
-async function commentateBall(ball) {
-  if (isConfigured()) {
-    // TODO(M6a): call provider with ball data only; fall back on failure.
-  }
+/** Deterministic one-liner — always available, used when Groq is unset or fails. */
+function fallbackCommentary(ball) {
   if (ball.isWicket) return `${ball.bowler} strikes — ${ball.batsman} departs (${(ball.wicketKind || '').toLowerCase()})!`;
   if (ball.runs === 6) return `${ball.batsman} launches ${ball.bowler} for SIX!`;
   if (ball.runs === 4) return `Crunched away by ${ball.batsman} — four runs.`;
   if (ball.extraType === 'WIDE') return `${ball.bowler} strays down the leg side, wide called.`;
+  if (ball.extraType === 'NO_BALL') return `No ball called — ${ball.bowler} oversteps, free hit coming.`;
   if (ball.runs === 0) return `Dot ball. ${ball.bowler} keeps the pressure on.`;
   return `${ball.batsman} works it away for ${ball.runs}.`;
 }
 
 /**
- * "Ask the match" — answers strictly from stored data.
- * Unanswerable questions are refused rather than hallucinated.
+ * One line of commentary for a ball, generated from the actual delivery
+ * data only. Groq failure/timeout falls back to the deterministic line so
+ * commentary is never missing.
  */
-async function askMatch(matchId, question) {
-  const q = question.toLowerCase();
-  const scorecard = await ballService.getScorecard(matchId);
-  const balls = await ballService.getBallsSince(matchId, 0);
-
-  if (isConfigured()) {
-    // TODO(M6b): RAG-style prompt with scorecard + ball data, guardrailed.
-  }
-
-  // Grounded fallbacks for common questions.
-  if (/top scorer|most runs|highest scorer/.test(q)) {
-    const byBatsman = new Map();
-    for (const b of balls) {
-      byBatsman.set(b.batsman, (byBatsman.get(b.batsman) || 0) + b.runs);
+async function commentateBall(ball) {
+  if (isConfigured() && env.llm.provider === 'groq') {
+    try {
+      const line = await callGroq(
+        [
+          {
+            role: 'system',
+            content:
+              'You are a cricket commentator. Write ONE short line (max 18 words) of lively ' +
+              'commentary for the delivery described as JSON. Use only the given facts — ' +
+              'never invent scores, player names, or match context. No hashtags, no emojis.',
+          },
+          {
+            role: 'user',
+            content: JSON.stringify({
+              over: `${ball.overNumber}.${ball.ballInOver}`,
+              bowler: ball.bowler,
+              batsman: ball.batsman,
+              runs: ball.runs,
+              extras: ball.extras,
+              extraType: ball.extraType,
+              wicket: ball.isWicket ? ball.wicketKind : null,
+            }),
+          },
+        ],
+        { maxTokens: 48 },
+      );
+      const oneLine = line.split('\n').find((l) => l.trim())?.trim();
+      if (oneLine) return oneLine;
+    } catch (err) {
+      console.error(`[ai] Groq commentary failed (${err.message}) — using fallback`);
     }
-    if (byBatsman.size === 0) return 'No balls have been bowled yet, so there is no top scorer.';
-    const [name, runs] = [...byBatsman.entries()].sort((a, b) => b[1] - a[1])[0];
-    return `${name} is the top scorer with ${runs} runs.`;
   }
-  if (/score|runs|run rate/.test(q)) {
-    return `The score is ${scorecard.runs}/${scorecard.wickets} after ${scorecard.overs} overs (run rate ${scorecard.runRate}).`;
+  return fallbackCommentary(ball);
+}
+
+/**
+ * Fire-and-forget commentary pipeline: generate -> persist -> broadcast.
+ * MUST never be awaited in the ball hot path — AI latency or failure must
+ * not delay the scoreboard, the WebSocket fan-out, or the simulator.
+ */
+function commentateAndBroadcast(hub, matchId, ball) {
+  (async () => {
+    const text = await commentateBall(ball);
+    await ballService.saveCommentary(ball.id, text, isConfigured() ? env.llm.provider : 'fallback');
+    hub.broadcastEvent(matchId, { type: 'commentary', seq: ball.seq, ballId: ball.id, text });
+  })().catch((err) => console.error('[ai] commentary pipeline failed:', err.message));
+}
+
+/**
+ * Build the grounding context for Q&A — every number comes from PostgreSQL
+ * (current demo cycle), never from the model's own knowledge.
+ */
+async function buildMatchContext(matchId) {
+  const cycleStartSeq = await ballService.getCycleStartSeq(matchId);
+  const [innings1, innings2, stats1, stats2, latest] = await Promise.all([
+    ballService.getScorecard(matchId, 1, cycleStartSeq),
+    ballService.getScorecard(matchId, 2, cycleStartSeq),
+    ballService.getPlayerStats(matchId, 1, cycleStartSeq),
+    ballService.getPlayerStats(matchId, 2, cycleStartSeq),
+    ballService.getLatestBall(matchId),
+  ]);
+  const trim = (stats) => ({
+    batting: stats.batting.slice(0, 6).map((b) => ({ name: b.name, runs: b.runs, balls: b.ballsFaced, fours: b.fours, sixes: b.sixes, out: Boolean(b.dismissal) })),
+    bowling: stats.bowling.slice(0, 4).map((b) => ({ name: b.name, overs: b.overs, wickets: b.wickets, runsConceded: b.runsConceded, economy: b.economy })),
+  });
+  return {
+    innings1: { ...innings1, ...trim(stats1) },
+    innings2: innings2.legalBalls > 0 ? { ...innings2, ...trim(stats2) } : 'not started',
+    lastBall: latest
+      ? { over: `${latest.overNumber}.${latest.ballInOver}`, bowler: latest.bowler, batsman: latest.batsman, runs: latest.runs, wicket: latest.isWicket }
+      : 'none yet',
+  };
+}
+
+/** Deterministic answers for common questions — used when Groq is unset/fails. */
+function fallbackAnswer(question, ctx) {
+  const q = question.toLowerCase();
+  const current = ctx.innings2 !== 'not started' ? ctx.innings2 : ctx.innings1;
+  if (current.legalBalls === 0) {
+    return 'No balls have been bowled yet in this match — ask me again once play begins.';
+  }
+  if (/top scorer|most runs|highest scorer|best batsman/.test(q)) {
+    const top = current.batting[0];
+    if (!top) return 'No batting data is available yet.';
+    return `${top.name} is the top scorer with ${top.runs} runs off ${top.balls} balls.`;
+  }
+  if (/best bowler|most wickets|top bowler/.test(q)) {
+    const top = current.bowling[0];
+    if (!top || top.wickets === 0) return 'No wickets have fallen to a bowler yet.';
+    return `${top.name} has the best figures with ${top.wickets} wicket${top.wickets > 1 ? 's' : ''} for ${top.runsConceded}.`;
   }
   if (/wicket/.test(q)) {
-    return `${scorecard.wickets} wicket${scorecard.wickets === 1 ? '' : 's'} have fallen so far.`;
+    return `${current.wickets} wicket${current.wickets === 1 ? '' : 's'} have fallen in this innings.`;
   }
-  return "Sorry, I can only answer questions about this match's stored data — try asking about the score, wickets, or top scorer.";
+  if (/score|runs|run rate|rr\b/.test(q)) {
+    return `The score is ${current.runs}/${current.wickets} after ${current.overs} overs (run rate ${current.runRate}).`;
+  }
+  return "Sorry, I can only answer questions about this match's stored data — try asking about the score, wickets, top scorer, or best bowler.";
+}
+
+/**
+ * "Ask the match" — answers strictly from stored PostgreSQL data.
+ * The model gets the verified stats as JSON and is instructed to refuse
+ * anything not present in them; unknown questions, empty data, API
+ * failures and timeouts all degrade to the grounded deterministic answers.
+ */
+async function askMatch(matchId, question) {
+  const ctx = await buildMatchContext(matchId);
+
+  if (isConfigured() && env.llm.provider === 'groq') {
+    try {
+      const answer = await callGroq(
+        [
+          {
+            role: 'system',
+            content:
+              'You answer fan questions about a live cricket match using ONLY the JSON match ' +
+              'data provided below — every number and name must come from it. If the answer ' +
+              'cannot be determined from the data, say you do not have that information. ' +
+              'Never invent statistics. Keep answers friendly and under 40 words.\n\n' +
+              `MATCH DATA:\n${JSON.stringify(ctx)}`,
+          },
+          { role: 'user', content: question },
+        ],
+        { maxTokens: 120 },
+      );
+      const clean = answer.trim();
+      if (clean) return clean;
+    } catch (err) {
+      console.error(`[ai] Groq ask failed (${err.message}) — using grounded fallback`);
+    }
+  }
+  return fallbackAnswer(question, ctx);
 }
 
 /**
@@ -156,4 +263,4 @@ async function moderateChat(text) {
   return { allowed: true };
 }
 
-module.exports = { commentateBall, askMatch, moderateChat, isConfigured };
+module.exports = { commentateBall, commentateAndBroadcast, askMatch, moderateChat, isConfigured };

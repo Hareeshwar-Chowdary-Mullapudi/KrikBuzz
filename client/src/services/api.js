@@ -47,6 +47,9 @@ export const api = {
   listMatches: () => request('/matches'),
   getMatch: (id) => request(`/matches/${id}`),
   getBalls: (id, since = 0) => request(`/matches/${id}/balls?since=${since}`),
+  getScorecard: (id, innings) =>
+    request(`/matches/${id}/scorecard${innings ? `?innings=${innings}` : ''}`),
+  simulateBall: (id, payload) => request(`/matches/${id}/simulate`, { method: 'POST', body: payload }),
   predict: (id, payload) => request(`/matches/${id}/predictions`, { method: 'POST', body: payload }),
   leaderboard: (id) => request(`/matches/${id}/leaderboard`),
   postChat: (id, text) => request(`/matches/${id}/chat`, { method: 'POST', body: { text } }),

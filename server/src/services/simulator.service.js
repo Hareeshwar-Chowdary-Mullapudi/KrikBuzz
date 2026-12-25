@@ -3,6 +3,7 @@ const prisma = require('../config/prisma');
 const env = require('../config/env');
 const ballService = require('./ball.service');
 const predictionService = require('./prediction.service');
+const aiService = require('./ai.service');
 const scoring = require('./scoring.service');
 
 /**
@@ -350,6 +351,9 @@ function createSimulator(options = {}) {
       heartbeat();
 
       hub.broadcastBall(matchId, ball);
+
+      // AI commentary: async fire-and-forget — it must never delay the feed.
+      aiService.commentateAndBroadcast(hub, matchId, ball);
 
       // Settle predictions the moment an over completes and push the
       // refreshed leaderboard to every connected fan (M4).
