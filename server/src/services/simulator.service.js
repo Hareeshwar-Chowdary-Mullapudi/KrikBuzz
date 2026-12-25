@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const env = require('../config/env');
 const ballService = require('./ball.service');
+const predictionService = require('./prediction.service');
 const scoring = require('./scoring.service');
 
 /**
@@ -349,6 +350,13 @@ function createSimulator(options = {}) {
       heartbeat();
 
       hub.broadcastBall(matchId, ball);
+
+      // Settle predictions the moment an over completes and push the
+      // refreshed leaderboard to every connected fan (M4).
+      const settled = await predictionService.settleOverIfComplete(matchId, ball);
+      if (settled) {
+        hub.broadcastEvent(matchId, { type: 'over_settled', ...settled });
+      }
 
       // Match-flow transitions (after the ball is out)
       if (state.currentInnings === 1 && inningsExhausted(card)) {

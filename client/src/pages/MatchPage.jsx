@@ -5,13 +5,14 @@ import { useMatchSocket } from '../hooks/useMatchSocket'
 import Scoreboard from '../components/Scoreboard'
 import BallFeed from '../components/BallFeed'
 import ChatPanel from '../components/ChatPanel'
+import PredictionsPanel from '../components/PredictionsPanel'
 import { ErrorState, Loading } from '../components/StatusState'
 
 export default function MatchPage() {
   const { id } = useParams()
   const [match, setMatch] = useState(null)
   const [error, setError] = useState(null)
-  const { status, balls, chat } = useMatchSocket(id)
+  const { status, balls, chat, overSettled } = useMatchSocket(id)
 
   useEffect(() => {
     api
@@ -26,6 +27,7 @@ export default function MatchPage() {
   return (
     <div className="space-y-4">
       <Scoreboard match={match} balls={balls} status={status} />
+      <PredictionsPanel matchId={id} balls={balls} overSettled={overSettled} />
       <BallFeed balls={balls} />
       <ChatPanel matchId={id} messages={chat} />
     </div>

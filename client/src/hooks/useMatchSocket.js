@@ -11,12 +11,14 @@ export function useMatchSocket(matchId) {
   const [status, setStatus] = useState('connecting')
   const [balls, setBalls] = useState([])
   const [chat, setChat] = useState([])
+  const [overSettled, setOverSettled] = useState(null)
   const seenSeqs = useRef(new Set())
 
   useEffect(() => {
     seenSeqs.current = new Set()
     setBalls([])
     setChat([])
+    setOverSettled(null)
     setStatus('connecting')
 
     const socket = createMatchSocket({
@@ -32,6 +34,8 @@ export function useMatchSocket(matchId) {
           })
         } else if (msg.type === 'chat') {
           setChat((prev) => [...prev.slice(-99), msg.message])
+        } else if (msg.type === 'over_settled') {
+          setOverSettled(msg)
         } else if (msg.type === 'innings_break' || msg.type === 'match_result') {
           // New innings / new demo cycle: reset the local feed so the
           // scoreboard shows the current innings only (seqs keep rising).
@@ -44,5 +48,5 @@ export function useMatchSocket(matchId) {
     return () => socket.close()
   }, [matchId])
 
-  return { status, balls, chat }
+  return { status, balls, chat, overSettled }
 }

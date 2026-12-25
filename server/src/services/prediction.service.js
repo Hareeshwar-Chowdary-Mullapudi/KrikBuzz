@@ -74,6 +74,24 @@ async function settleOver(matchId, inningsNumber, overNumber) {
   return { actual, runs, settled: predictions.length };
 }
 
+/**
+ * If `ball` completed an over (6th legal delivery), settle that over's
+ * predictions and return { innings, over, runs, actual, settled, leaderboard }.
+ * Returns null for any other ball. Called after every recorded ball so the
+ * leaderboard updates the moment an over finishes.
+ */
+async function settleOverIfComplete(matchId, ball) {
+  if (!ball?.isLegal || ball.ballInOver !== 6) return null;
+  const result = await settleOver(matchId, ball.inningsNumber, ball.overNumber);
+  const leaderboard = await getLeaderboard(matchId);
+  return {
+    innings: ball.inningsNumber,
+    over: ball.overNumber,
+    ...result,
+    leaderboard,
+  };
+}
+
 async function getLeaderboard(matchId) {
   const grouped = await prisma.prediction.groupBy({
     by: ['userId'],
@@ -99,4 +117,4 @@ async function getLeaderboard(matchId) {
   }));
 }
 
-module.exports = { createPrediction, settleOver, getLeaderboard, bucketForRuns, pointsFor };
+module.exports = { createPrediction, settleOver, settleOverIfComplete, getLeaderboard, bucketForRuns, pointsFor };

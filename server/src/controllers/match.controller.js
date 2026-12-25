@@ -1,5 +1,6 @@
 const matchService = require('../services/match.service');
 const ballService = require('../services/ball.service');
+const predictionService = require('../services/prediction.service');
 const prisma = require('../config/prisma');
 
 async function listMatches(req, res, next) {
@@ -87,7 +88,12 @@ async function simulateBall(req, res, next) {
       wicketKind: req.body.wicketKind ?? null,
     });
     hub.broadcastBall(match.id, stored);
-    res.status(201).json({ ball: stored });
+    // Over complete? Settle its predictions and push the leaderboard (M4).
+    const settled = await predictionService.settleOverIfComplete(match.id, stored);
+    if (settled) {
+      hub.broadcastEvent(match.id, { type: 'over_settled', ...settled });
+    }
+    res.status(201).json({ ball: stored, settled });
   } catch (err) {
     next(err);
   }
