@@ -14,6 +14,7 @@ export function useMatchSocket(matchId) {
   const [overSettled, setOverSettled] = useState(null)
   const [inningsBreak, setInningsBreak] = useState(null)
   const [matchResult, setMatchResult] = useState(null)
+  const [inningsSummary, setInningsSummary] = useState(null)
   // Seq of the most recent LIVE ball (after the replay's caught_up marker) —
   // 0 while everything we have is replayed history.
   const [liveSeq, setLiveSeq] = useState(0)
@@ -28,6 +29,7 @@ export function useMatchSocket(matchId) {
     setOverSettled(null)
     setInningsBreak(null)
     setMatchResult(null)
+    setInningsSummary(null)
     setLiveSeq(0)
     setStatus('connecting')
 
@@ -46,6 +48,7 @@ export function useMatchSocket(matchId) {
             setLiveSeq(msg.seq)
             setInningsBreak((prev) => (prev ? null : prev))
             setMatchResult((prev) => (prev ? null : prev))
+            setInningsSummary((prev) => (prev ? null : prev))
           }
           setBalls((prev) => {
             const next = [...prev, msg.ball]
@@ -61,6 +64,8 @@ export function useMatchSocket(matchId) {
           )
         } else if (msg.type === 'over_settled') {
           setOverSettled(msg)
+        } else if (msg.type === 'innings_summary') {
+          setInningsSummary(msg)
         } else if (msg.type === 'innings_break' || msg.type === 'match_result') {
           // New innings / new demo cycle: reset the local feed so the
           // scoreboard shows the current innings only (seqs keep rising).
@@ -75,5 +80,5 @@ export function useMatchSocket(matchId) {
     return () => socket.close()
   }, [matchId])
 
-  return { status, balls, chat, overSettled, inningsBreak, matchResult, liveSeq }
+  return { status, balls, chat, overSettled, inningsBreak, matchResult, inningsSummary, liveSeq }
 }

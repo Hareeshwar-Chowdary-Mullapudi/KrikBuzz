@@ -397,6 +397,8 @@ function createSimulator(options = {}) {
       chase: { runs: chaseCard.runs, wickets: chaseCard.wickets, overs: chaseCard.overs },
     });
     console.log(`[simulator] match "${matchId}" finished: ${result}`);
+    // AI summary of the chase (3 highlights) — fire-and-forget.
+    aiService.summarizeAndBroadcast(hub, matchId, 2);
 
     // Automatic new demo cycle after a short break.
     schedule(async () => {
@@ -418,7 +420,8 @@ function createSimulator(options = {}) {
       innings1: { runs: card.runs, wickets: card.wickets, overs: card.overs },
     });
     console.log(`[simulator] innings break — ${match.teamA.name} ${card.runs}/${card.wickets}, target ${target}`);
-    // TODO(G2): AI innings summary with 3 highlights goes here.
+    // AI innings summary (3 highlights) — fire-and-forget, never delays the break.
+    aiService.summarizeAndBroadcast(hub, matchId, 1);
 
     schedule(async () => {
       const fresh = await ensureState();

@@ -138,6 +138,32 @@ async function main() {
     check('unrelated question is refused, not hallucinated',
       r.status === 200 && /sorry|only answer|do not have|cannot|can't/i.test(r.data.answer),
       r.data.answer);
+
+    // --- Innings summary: exactly 3 highlights, grounded in real data -------
+    console.log('-- Innings summary --');
+    r = await api(`/matches/${MATCH_ID}/innings-summary?innings=1`);
+    const s = r.data.summary;
+    check('summary endpoint responds 200', r.status === 200, `got ${r.status}`);
+    check('summary has EXACTLY three highlights',
+      Boolean(s) && Array.isArray(s.highlights) && s.highlights.length === 3
+        && s.highlights.every((h) => typeof h === 'string' && h.trim().length > 0),
+      JSON.stringify(s?.highlights));
+    check('summary score reflects real data (6/0)',
+      Boolean(s) && s.score === '6/0' && s.overs === '0.1', `${s?.score} in ${s?.overs}`);
+    const joined = (s?.highlights ?? []).join(' ');
+    check('highlight names the real top scorer', joined.includes(batsman.name), joined);
+    check('highlight names the real bowler', joined.includes(bowler.name), joined);
+    check('highlight reports the biggest over (1st, 6 runs)',
+      /1st|first|opening/i.test(joined) && /6/.test(joined), joined);
+
+    r = await api(`/matches/${MATCH_ID}/innings-summary?innings=2`);
+    check('unplayed innings -> three honest "no data" lines',
+      r.status === 200 && r.data.summary.highlights.length === 3
+        && /not started|no .* data/i.test(r.data.summary.highlights.join(' ')),
+      JSON.stringify(r.data.summary?.highlights));
+
+    r = await api(`/matches/${MATCH_ID}/innings-summary?innings=3`);
+    check('invalid innings -> 400', r.status === 400, `got ${r.status}`);
   } finally {
     await cleanupMatch();
   }

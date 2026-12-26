@@ -3,6 +3,12 @@ const prisma = require('../config/prisma');
 const ballService = require('../services/ball.service');
 
 const HEARTBEAT_MS = parseInt(process.env.WS_HEARTBEAT_MS || '30000', 10);
+// Slow-consumer guard: a client that stops reading (stalled tab, dead
+// network without a FIN) makes ws buffer every outgoing ball in memory.
+// Past this many buffered bytes we drop the client — it can reconnect with
+// ?since= and replay what it missed. One slow fan must never grow server
+// memory or delay the fan-out for everyone else.
+const MAX_BUFFERED_BYTES = parseInt(process.env.WS_MAX_BUFFERED_BYTES || '1048576', 10);
 
 /**
  * WebSocket hub — fans out every ball to every connected fan of a match (M3).
@@ -47,10 +53,25 @@ function createHub() {
     clients.delete(ws);
   }
 
+  /** True when the socket is drowning — terminate before memory balloons. */
+  function isDrowning(ws) {
+    return ws.bufferedAmount > MAX_BUFFERED_BYTES;
+  }
+
+  function dropSlowConsumer(ws, matchId) {
+    console.warn(`[ws] dropping slow client on match "${matchId}" (buffered ${ws.bufferedAmount} bytes)`);
+    leave(ws);
+    ws.terminate();
+  }
+
   function send(ws, message) {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify(message));
+    if (ws.readyState !== ws.OPEN) return;
+    if (isDrowning(ws)) {
+      const client = clients.get(ws);
+      dropSlowConsumer(ws, client?.matchId ?? '?');
+      return;
     }
+    ws.send(JSON.stringify(message));
   }
 
   /** Fan out a stored ball; replaying clients buffer it for ordered flush. */
@@ -63,6 +84,10 @@ function createHub() {
       if (client.replaying) {
         client.queue.push(ball);
       } else if (ws.readyState === ws.OPEN) {
+        if (isDrowning(ws)) {
+          dropSlowConsumer(ws, matchId);
+          continue;
+        }
         ws.send(JSON.stringify({ type: 'ball', seq: ball.seq, ball }));
       }
     }
@@ -74,7 +99,12 @@ function createHub() {
     if (!room) return;
     const payload = JSON.stringify(event);
     for (const ws of room) {
-      if (ws.readyState === ws.OPEN) ws.send(payload);
+      if (ws.readyState !== ws.OPEN) continue;
+      if (isDrowning(ws)) {
+        dropSlowConsumer(ws, matchId);
+        continue;
+      }
+      ws.send(payload);
     }
   }
 

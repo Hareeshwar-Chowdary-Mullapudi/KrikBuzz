@@ -7,6 +7,8 @@ import BallFeed from '../components/BallFeed'
 import ChatPanel from '../components/ChatPanel'
 import PredictionsPanel from '../components/PredictionsPanel'
 import AskPanel from '../components/AskPanel'
+import InningsSummary from '../components/InningsSummary'
+import WicketAlerts from '../components/WicketAlerts'
 import { ErrorState, Loading } from '../components/StatusState'
 
 export default function MatchPage() {
@@ -17,13 +19,22 @@ export default function MatchPage() {
   const [maxOvers, setMaxOvers] = useState(20)
   // Completed match loaded mid-break (no match_result event seen on this socket).
   const [completedView, setCompletedView] = useState(null)
-  const { status, balls, chat, overSettled, inningsBreak, matchResult, liveSeq } = useMatchSocket(id)
+  // Offline PWA cache: when the API layer serves from localStorage it tags
+  // the payload with __cachedAt so the scoreboard can show how old it is.
+  const [cachedAt, setCachedAt] = useState(null)
+  // Last scorecard snapshot from the API — shown until the socket feed
+  // arrives (and all that's available when offline).
+  const [snapshot, setSnapshot] = useState(null)
+  const { status, balls, chat, overSettled, inningsBreak, matchResult, inningsSummary, liveSeq } =
+    useMatchSocket(id)
 
   useEffect(() => {
     api
       .getMatch(id)
       .then(async (data) => {
         setMatch(data.match)
+        setCachedAt(data.__cachedAt ?? null)
+        setSnapshot(data.scorecard ?? null)
         setTarget(data.target ?? null)
         setMaxOvers(data.maxOvers ?? 20)
         // Opened the page after the match ended: rebuild the final view
@@ -73,12 +84,16 @@ export default function MatchPage() {
         target={target}
         maxOvers={maxOvers}
         result={matchResult ?? completedView}
+        cachedAt={cachedAt}
+        snapshot={snapshot}
       />
-      <div className="flex justify-end">
+      <div className="flex items-center justify-between">
+        <WicketAlerts balls={balls} liveSeq={liveSeq} />
         <Link to={`/matches/${id}/scorecard`} className="text-sm text-emerald-400 hover:underline">
           Full scorecard →
         </Link>
       </div>
+      <InningsSummary summary={inningsSummary} />
       <PredictionsPanel matchId={id} balls={balls} overSettled={overSettled} />
       <BallFeed balls={balls} />
       <AskPanel matchId={id} />

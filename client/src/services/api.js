@@ -14,21 +14,56 @@ export function setToken(token) {
   else localStorage.removeItem(TOKEN_KEY)
 }
 
+// Offline scorecard support: every successful read of match data is
+// timestamped into localStorage; when the network is gone the last good
+// response is served with `__cachedAt` so the UI can say exactly how
+// stale it is ("last updated …").
+const CACHE_PREFIX = 'krikbuzz.cache:'
+const isCacheable = (path) => path.startsWith('/matches')
+
+function readCache(path) {
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIX + path)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+function writeCache(path, data) {
+  try {
+    localStorage.setItem(CACHE_PREFIX + path, JSON.stringify({ at: Date.now(), data }))
+  } catch {
+    /* storage full/blocked — offline mode just won't have this entry */
+  }
+}
+
 async function request(path, { method = 'GET', body } = {}) {
   const headers = { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
 
-  const res = await fetch(`/api${path}`, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-  })
+  let res
+  try {
+    res = await fetch(`/api${path}`, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    })
+  } catch (networkErr) {
+    // Network down (offline): fall back to the last good read, clearly marked.
+    if (method === 'GET' && isCacheable(path)) {
+      const cached = readCache(path)
+      if (cached) return { ...cached.data, __cachedAt: cached.at }
+    }
+    throw networkErr
+  }
 
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     throw new ApiError(data.error || `Request failed (${res.status})`, res.status)
   }
+  if (method === 'GET' && isCacheable(path)) writeCache(path, data)
   return data
 }
 
@@ -55,4 +90,5 @@ export const api = {
   postChat: (id, text) => request(`/matches/${id}/chat`, { method: 'POST', body: { text } }),
   getChat: (id) => request(`/matches/${id}/chat`),
   ask: (id, question) => request(`/matches/${id}/ask`, { method: 'POST', body: { question } }),
+  getInningsSummary: (id, innings) => request(`/matches/${id}/innings-summary?innings=${innings}`),
 }

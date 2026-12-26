@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api } from '../services/api'
 import { ErrorState, Loading } from '../components/StatusState'
+import InningsSummary from '../components/InningsSummary'
 
 const REFRESH_MS = 5000
 
@@ -80,21 +81,42 @@ export default function ScorecardPage() {
   const [matchInfo, setMatchInfo] = useState(null)
   const [innings, setInnings] = useState(1)
   const [cards, setCards] = useState({ 1: null, 2: null })
+  const [summaries, setSummaries] = useState({ 1: null, 2: null })
+  const [cachedAt, setCachedAt] = useState(null)
   const [error, setError] = useState(null)
 
   useEffect(() => {
     api
       .getMatch(id)
-      .then(setMatchInfo)
+      .then((data) => {
+        setMatchInfo(data)
+        if (data.__cachedAt) setCachedAt(data.__cachedAt)
+      })
       .catch((err) => setError(err.message))
   }, [id])
 
   const load = useCallback(() => {
     // Fetch both innings together so switching tabs never flashes empty data.
     Promise.all([api.getScorecard(id, 1), api.getScorecard(id, 2)])
-      .then(([one, two]) => setCards({ 1: one, 2: two }))
+      .then(([one, two]) => {
+        setCards({ 1: one, 2: two })
+        const at = one.__cachedAt ?? two.__cachedAt
+        if (at) setCachedAt(at)
+      })
       .catch((err) => setError(err.message))
   }, [id])
+
+  // AI innings summary (three highlights) — fetched once per innings, only
+  // after that innings has actually produced balls (404/empty otherwise is
+  // fine: the summary card just stays hidden).
+  useEffect(() => {
+    const card = cards[innings]
+    if (!card?.scorecard || card.scorecard.legalBalls === 0 || summaries[innings]) return
+    api
+      .getInningsSummary(id, innings)
+      .then((data) => setSummaries((s) => ({ ...s, [innings]: data.summary })))
+      .catch(() => {})
+  }, [id, innings, cards, summaries])
 
   useEffect(() => {
     load()
@@ -127,6 +149,12 @@ export default function ScorecardPage() {
       <Link to={`/matches/${id}`} className="text-sm text-emerald-400 hover:underline">
         ← Back to live match
       </Link>
+
+      {cachedAt && (
+        <p role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-300">
+          Offline — scorecard last updated {new Date(cachedAt).toLocaleTimeString()}
+        </p>
+      )}
 
       <div className="flex items-center justify-between">
         <h1 className="text-lg font-bold">Scorecard</h1>
@@ -189,6 +217,8 @@ export default function ScorecardPage() {
         <Loading label="Loading scorecard…" />
       ) : (
         <>
+          <InningsSummary summary={summaries[innings]} />
+
           <section aria-label="Batting" className="rounded-xl border border-zinc-800 p-4">
             <h2 className="mb-2 text-sm font-semibold text-zinc-300">
               Batting — Innings {innings}

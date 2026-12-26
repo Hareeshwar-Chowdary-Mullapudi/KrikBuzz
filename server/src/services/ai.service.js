@@ -350,4 +350,126 @@ async function moderateChat(text) {
   return { allowed: true };
 }
 
-module.exports = { commentateBall, commentateAndBroadcast, askMatch, moderateChat, isConfigured };
+// ---------------------------------------------------------------------------
+// Innings summary — exactly three highlights, every fact from stored data
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the three deterministic highlights for an innings from actual
+ * PostgreSQL stats: top scorer, best bowler, biggest over. Never invents
+ * anything — innings with no balls gets three honest "no data" lines.
+ */
+async function buildHighlights(matchId, inningsNumber) {
+  const cycleStartSeq = await ballService.getCycleStartSeq(matchId);
+  const [card, stats, balls] = await Promise.all([
+    ballService.getScorecard(matchId, inningsNumber, cycleStartSeq),
+    ballService.getPlayerStats(matchId, inningsNumber, cycleStartSeq),
+    prisma.ball.findMany({
+      where: { matchId, seq: { gt: cycleStartSeq }, innings: { number: inningsNumber } },
+      select: { runs: true, extras: true, over: { select: { number: true } } },
+    }),
+  ]);
+
+  if (card.legalBalls === 0 && balls.length === 0) {
+    return {
+      score: '0/0',
+      overs: '0.0',
+      highlights: [
+        'Innings has not started yet.',
+        'No batting data available.',
+        'No bowling data available.',
+      ],
+    };
+  }
+
+  const score = `${card.runs}/${card.wickets}`;
+
+  // 1. Top scorer (falls back to the team total if nobody scored).
+  const topBat = stats.batting[0];
+  const batting = topBat && topBat.runs > 0
+    ? `${topBat.name} led the scoring with ${topBat.runs} off ${topBat.ballsFaced} balls` +
+      ` (${topBat.fours} fours, ${topBat.sixes} sixes).`
+    : `The innings finished at ${score} in ${card.overs} overs.`;
+
+  // 2. Best bowler (most wickets, then fewest runs; most economical if no wickets).
+  const withWickets = stats.bowling.filter((b) => b.wickets > 0);
+  let bowling;
+  if (withWickets.length > 0) {
+    const best = withWickets[0];
+    bowling = `${best.name} was the pick of the bowlers with ${best.wickets}/${best.runsConceded} in ${best.overs} overs.`;
+  } else if (stats.bowling.length > 0) {
+    const econ = [...stats.bowling].sort((a, b) => a.economy - b.economy)[0];
+    bowling = `No wickets fell — ${econ.name} was the most economical bowler, conceding ${econ.runsConceded} in ${econ.overs} overs.`;
+  } else {
+    bowling = 'No bowling data available.';
+  }
+
+  // 3. Biggest over of the innings.
+  const runsByOver = new Map();
+  for (const b of balls) {
+    const n = b.over?.number ?? 0;
+    runsByOver.set(n, (runsByOver.get(n) ?? 0) + b.runs + b.extras);
+  }
+  let moment = `Run rate for the innings: ${card.runRate}.`;
+  if (runsByOver.size > 0) {
+    const [overNo, overRuns] = [...runsByOver.entries()].reduce((a, b) => (b[1] > a[1] ? b : a));
+    moment = `The biggest over was the ${overNo}${ordinalSuffix(overNo)}, which went for ${overRuns} runs.`;
+  }
+
+  return { score, overs: card.overs, highlights: [batting, bowling, moment] };
+}
+
+function ordinalSuffix(n) {
+  const s = ['th', 'st', 'nd', 'rd'];
+  const v = n % 100;
+  return s[(v - 20) % 10] || s[v] || s[0];
+}
+
+/**
+ * Innings summary with EXACTLY three highlights. Facts come from
+ * buildHighlights (stored data only); when Groq is configured it merely
+ * re-words those facts, and its output is accepted only if it returns
+ * exactly three non-empty strings — otherwise the deterministic lines stand.
+ */
+async function summarizeInnings(matchId, inningsNumber) {
+  const base = await buildHighlights(matchId, inningsNumber);
+
+  if (isConfigured() && env.llm.provider === 'groq') {
+    try {
+      const content = await callGroq(
+        [
+          {
+            role: 'system',
+            content:
+              'You are a cricket broadcaster. Rewrite the three innings highlights provided as ' +
+              'JSON into vivid one-line broadcast highlights. Keep every name, number and fact ' +
+              'EXACTLY as given — invent nothing. Respond with ONLY a JSON array of exactly 3 strings.',
+          },
+          { role: 'user', content: JSON.stringify(base.highlights) },
+        ],
+        { maxTokens: 160 },
+      );
+      const parsed = JSON.parse(content.match(/\[[\s\S]*\]/)?.[0] ?? '');
+      if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((h) => typeof h === 'string' && h.trim())) {
+        return { innings: inningsNumber, score: base.score, overs: base.overs, highlights: parsed.map((h) => h.trim()), provider: 'groq' };
+      }
+      console.error('[ai] Groq summary did not return exactly 3 highlights — using fallback');
+    } catch (err) {
+      console.error(`[ai] Groq summary failed (${err.message}) — using fallback`);
+    }
+  }
+  return { innings: inningsNumber, score: base.score, overs: base.overs, highlights: base.highlights, provider: 'fallback' };
+}
+
+/**
+ * Fire-and-forget innings summary: generate from stored data, then broadcast.
+ * Never awaited in the match-flow path — AI latency must not delay the break.
+ */
+function summarizeAndBroadcast(hub, matchId, inningsNumber) {
+  (async () => {
+    const summary = await summarizeInnings(matchId, inningsNumber);
+    hub.broadcastEvent(matchId, { type: 'innings_summary', ...summary });
+  })().catch((err) => console.error('[ai] innings summary pipeline failed:', err.message));
+}
+
+module.exports = { commentateBall, commentateAndBroadcast, askMatch, moderateChat, summarizeInnings, summarizeAndBroadcast, isConfigured };

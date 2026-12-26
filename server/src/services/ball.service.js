@@ -74,35 +74,47 @@ async function recordBall(matchId, data) {
   // Cricket rules are enforced before anything touches the DB (M2).
   scoring.validateDelivery(data);
 
-  const created = await prisma.$transaction(async (tx) => {
-    const match = await tx.match.findUnique({ where: { id: matchId } });
-    if (!match) throw Object.assign(new Error(`Match not found: ${matchId}`), { status: 404 });
+  // Two writers (simulator tick + admin simulate) can read the same max seq
+  // concurrently; the unique (matchId, seq) constraint rejects the loser with
+  // P2002. Retry with a freshly-read seq instead of dropping the delivery.
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const created = await prisma.$transaction(async (tx) => {
+        const match = await tx.match.findUnique({ where: { id: matchId } });
+        if (!match) throw Object.assign(new Error(`Match not found: ${matchId}`), { status: 404 });
 
-    const innings = await ensureInnings(tx, match, data.inningsNumber);
-    const over = await ensureOver(tx, innings.id, data.overNumber, data.bowlerId);
-    const seq = await getNextSeq(matchId, tx);
+        const innings = await ensureInnings(tx, match, data.inningsNumber);
+        const over = await ensureOver(tx, innings.id, data.overNumber, data.bowlerId);
+        const seq = await getNextSeq(matchId, tx);
 
-    return tx.ball.create({
-      data: {
-        seq,
-        matchId,
-        inningsId: innings.id,
-        overId: over.id,
-        ballInOver: data.ballInOver,
-        batsmanId: data.batsmanId,
-        bowlerId: data.bowlerId,
-        runs: data.runs ?? 0,
-        extras: data.extras ?? 0,
-        extraType: data.extraType ?? null,
-        isLegal: data.isLegal ?? scoring.defaultIsLegal(data.extraType ?? null),
-        isWicket: data.isWicket ?? false,
-        wicketKind: data.wicketKind ?? null,
-        meta: data.meta ?? null,
-      },
-      include: ballInclude,
-    });
-  });
-  return flatten(created);
+        return tx.ball.create({
+          data: {
+            seq,
+            matchId,
+            inningsId: innings.id,
+            overId: over.id,
+            ballInOver: data.ballInOver,
+            batsmanId: data.batsmanId,
+            bowlerId: data.bowlerId,
+            runs: data.runs ?? 0,
+            extras: data.extras ?? 0,
+            extraType: data.extraType ?? null,
+            isLegal: data.isLegal ?? scoring.defaultIsLegal(data.extraType ?? null),
+            isWicket: data.isWicket ?? false,
+            wicketKind: data.wicketKind ?? null,
+            meta: data.meta ?? null,
+          },
+          include: ballInclude,
+        });
+      });
+      return flatten(created);
+    } catch (err) {
+      if (err.code === 'P2002' && attempt < MAX_ATTEMPTS) continue; // seq race — retry
+      throw err;
+    }
+  }
+  throw new Error('unreachable');
 }
 
 /** Every ball after `since` (exclusive), in order. Used by polling + replay. */

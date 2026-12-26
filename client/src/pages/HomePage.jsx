@@ -12,13 +12,17 @@ const STATUS_BADGE = {
 
 export default function HomePage() {
   const [matches, setMatches] = useState(null)
+  const [cachedAt, setCachedAt] = useState(null)
   const [error, setError] = useState(null)
 
   const load = useCallback(() => {
     setError(null)
     api
       .listMatches()
-      .then(({ matches }) => setMatches(matches))
+      .then((data) => {
+        setMatches(data.matches)
+        setCachedAt(data.__cachedAt ?? null)
+      })
       .catch((err) => setError(err.message))
   }, [])
 
@@ -35,6 +39,11 @@ export default function HomePage() {
   return (
     <div className="space-y-3">
       <h1 className="text-xl font-bold">Matches</h1>
+      {cachedAt && (
+        <p role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-300">
+          Offline — scores last updated {new Date(cachedAt).toLocaleTimeString()}
+        </p>
+      )}
       <ul className="space-y-3">
         {matches.map((m) => {
           const badge = STATUS_BADGE[m.status] ?? STATUS_BADGE.UPCOMING

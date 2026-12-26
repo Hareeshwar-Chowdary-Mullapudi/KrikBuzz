@@ -1,19 +1,32 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { api } from '../services/api'
 
 const SUGGESTIONS = ['What is the score?', 'Who is the top scorer?', 'Best bowler so far?']
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
 
 /**
  * "Ask the match" (M6) — grounded Q&A against stored match data.
  * The backend refuses questions it can't answer from verified stats.
+ * Voice bonus: dictate the question (Web Speech API); voice-asked
+ * answers are spoken back.
  */
 export default function AskPanel({ matchId }) {
   const [question, setQuestion] = useState('')
   const [history, setHistory] = useState([]) // [{ q, a }]
   const [asking, setAsking] = useState(false)
   const [error, setError] = useState(null)
+  const [listening, setListening] = useState(false)
+  const recognitionRef = useRef(null)
 
-  async function ask(q) {
+  function speak(text) {
+    if (!('speechSynthesis' in window)) return
+    window.speechSynthesis.cancel()
+    const utterance = new SpeechSynthesisUtterance(text)
+    utterance.rate = 1.05
+    window.speechSynthesis.speak(utterance)
+  }
+
+  async function ask(q, { speakAnswer = false } = {}) {
     const trimmed = q.trim()
     if (!trimmed || asking) return
     setAsking(true)
@@ -22,11 +35,34 @@ export default function AskPanel({ matchId }) {
       const { answer } = await api.ask(matchId, trimmed)
       setHistory((prev) => [...prev.slice(-9), { q: trimmed, a: answer }])
       setQuestion('')
+      if (speakAnswer) speak(answer)
     } catch (err) {
       setError(err.message)
     } finally {
       setAsking(false)
     }
+  }
+
+  function startListening() {
+    if (!SpeechRecognition || listening || asking) return
+    const recognition = new SpeechRecognition()
+    recognition.lang = 'en-IN'
+    recognition.interimResults = false
+    recognition.maxAlternatives = 1
+    recognitionRef.current = recognition
+    recognition.onresult = (event) => {
+      const transcript = event.results[0][0].transcript
+      if (transcript) ask(transcript, { speakAnswer: true })
+    }
+    recognition.onend = () => setListening(false)
+    recognition.onerror = () => setListening(false)
+    setListening(true)
+    recognition.start()
+  }
+
+  function stopListening() {
+    recognitionRef.current?.stop()
+    setListening(false)
   }
 
   return (
@@ -96,7 +132,28 @@ export default function AskPanel({ matchId }) {
         >
           Ask
         </button>
+        {SpeechRecognition && (
+          <button
+            type="button"
+            onClick={listening ? stopListening : startListening}
+            disabled={asking}
+            aria-pressed={listening}
+            title={listening ? 'Stop listening' : 'Ask by voice'}
+            className={`rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50 ${
+              listening
+                ? 'animate-pulse border-red-600 bg-red-500/15 text-red-300'
+                : 'border-zinc-700 text-zinc-300 hover:border-emerald-600'
+            }`}
+          >
+            {listening ? '■ Stop' : '🎙 Voice'}
+          </button>
+        )}
       </form>
+      {listening && (
+        <p role="status" className="mt-2 text-xs text-red-300">
+          Listening… ask your question now.
+        </p>
+      )}
       {error && (
         <p role="alert" className="mt-2 text-xs text-red-400">
           {error}

@@ -5,6 +5,7 @@ const chatController = require('../controllers/chat.controller');
 const askController = require('../controllers/ask.controller');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { validate } = require('../middleware/validate');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const {
   predictionSchema,
   chatSchema,
@@ -13,6 +14,13 @@ const {
 } = require('../validation/schemas');
 
 const router = Router();
+
+// Ask hits an external LLM — cap per IP so one fan can't run up provider cost.
+const askLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 20,
+  message: 'Too many questions — try again in a minute',
+});
 
 // Matches & live feed
 router.get('/', matchController.listMatches);
@@ -34,7 +42,10 @@ router.post('/:id/chat', requireAuth, validate(chatSchema), chatController.postM
 router.get('/:id/chat', chatController.getMessages);
 
 // Ask the match (AI)
-router.post('/:id/ask', validate(askSchema), askController.ask);
+router.post('/:id/ask', askLimiter, validate(askSchema), askController.ask);
+
+// AI innings summary (three highlights from stored data)
+router.get('/:id/innings-summary', askLimiter, askController.inningsSummary);
 
 // Admin-only simulation
 router.post(

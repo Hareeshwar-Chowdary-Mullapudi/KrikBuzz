@@ -24,8 +24,17 @@ function FinalScore({ team, card }) {
  * from the API) it switches to the final view: MATCH COMPLETED badge,
  * the result text and both teams' final scores.
  */
-export default function Scoreboard({ match, balls, status, target, maxOvers = 20, result = null }) {
-  const { runs, wickets, overs, runRate, legalBalls, innings } = scorecardFromBalls(balls)
+export default function Scoreboard({ match, balls, status, target, maxOvers = 20, result = null, cachedAt = null, snapshot = null }) {
+  const fromBalls = scorecardFromBalls(balls)
+  // Offline / pre-socket: no ball feed yet — fall back to the last scorecard
+  // snapshot from the API so the score is never a misleading 0/0.
+  const { runs, wickets, overs, runRate, legalBalls, innings } =
+    balls.length === 0 && snapshot ? snapshot : fromBalls
+
+  // Offline PWA mode: data came from the local cache — say exactly how old.
+  const offlineNote = cachedAt
+    ? `Offline — scores last updated ${new Date(cachedAt).toLocaleTimeString()}`
+    : null
 
   const battingTeam = innings === 2 ? (match?.teamB ?? 'Team B') : (match?.teamA ?? 'Team A')
 
@@ -43,6 +52,11 @@ export default function Scoreboard({ match, balls, status, target, maxOvers = 20
         aria-label="Match result"
         className="rounded-xl bg-gradient-to-br from-emerald-900 to-emerald-950 p-4 shadow-lg"
       >
+        {offlineNote && (
+          <p className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300">
+            {offlineNote}
+          </p>
+        )}
         <div className="flex items-center justify-between text-sm text-emerald-200/80">
           <span className="font-medium uppercase tracking-wide">
             {match?.teamA ?? 'Team A'} vs {match?.teamB ?? 'Team B'}
@@ -73,6 +87,11 @@ export default function Scoreboard({ match, balls, status, target, maxOvers = 20
       aria-label="Live scoreboard"
       className="rounded-xl bg-gradient-to-br from-emerald-900 to-emerald-950 p-4 shadow-lg"
     >
+      {offlineNote && (
+        <p className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300">
+          {offlineNote}
+        </p>
+      )}
       <div className="flex items-center justify-between text-sm text-emerald-200/80">
         <span className="font-medium uppercase tracking-wide">
           {match?.teamA ?? 'Team A'} vs {match?.teamB ?? 'Team B'}
