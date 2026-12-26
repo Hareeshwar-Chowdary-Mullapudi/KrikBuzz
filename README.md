@@ -213,7 +213,7 @@ Configure these in `server/.env` (see `server/.env.example`):
 | `WS_MAX_BUFFERED_BYTES` | `1048576` | Per-socket backpressure limit before dropping slow clients |
 | `LLM_PROVIDER` | *(unset)* | Optional LLM provider (`groq`); unset uses deterministic fallbacks |
 | `LLM_API_KEY` | *(unset)* | API key for the configured LLM provider |
-| `LLM_MODEL` | `llama-3.1-8b-instant` | Model identifier for Groq requests |
+| `LLM_MODEL` | `qwen/qwen3.8-27b` | Model identifier for Groq requests |
 | `LLM_TIMEOUT_MS` | `5000` | Timeout for LLM requests before falling back |
 
 ---

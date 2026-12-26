@@ -38,6 +38,11 @@ function writeCache(path, data) {
   }
 }
 
+// In split-origin production (e.g. Vercel + Render), set VITE_API_URL to
+// https://<your-backend>.onrender.com/api. Locally it falls back to /api
+// (proxied by Vite to localhost:4000).
+const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '')
+
 async function request(path, { method = 'GET', body } = {}) {
   const headers = { 'Content-Type': 'application/json' }
   const token = getToken()
@@ -45,7 +50,7 @@ async function request(path, { method = 'GET', body } = {}) {
 
   let res
   try {
-    res = await fetch(`/api${path}`, {
+    res = await fetch(`${API_BASE}${path}`, {
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,

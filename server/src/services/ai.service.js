@@ -42,7 +42,7 @@ async function callGroq(messages, { maxTokens = 64 } = {}) {
         Authorization: `Bearer ${env.llm.apiKey}`,
       },
       body: JSON.stringify({
-        model: env.llm.model || 'llama-3.1-8b-instant',
+        model: env.llm.model || 'qwen/qwen3.8-27b',
         messages,
         temperature: 0,
         max_tokens: maxTokens,
@@ -194,7 +194,7 @@ async function commentateBall(ball, situation = null) {
             }),
           },
         ],
-        { maxTokens: 60 },
+        { maxTokens: 256 },
       );
       const oneLine = line.split('\n').find((l) => l.trim())?.trim();
       if (oneLine) return oneLine;
@@ -295,7 +295,7 @@ async function askMatch(matchId, question) {
           },
           { role: 'user', content: question },
         ],
-        { maxTokens: 120 },
+        { maxTokens: 320 },
       );
       const clean = answer.trim();
       if (clean) return clean;
@@ -336,7 +336,7 @@ async function moderateChat(text) {
             'Respond with ONLY a JSON object: {"allowed": boolean, "reason": string}.',
         },
         { role: 'user', content: text },
-      ]);
+      ], { maxTokens: 256 });
       const verdict = parseJsonObject(content);
       if (typeof verdict.allowed !== 'boolean') throw new Error('verdict missing "allowed"');
       return verdict.allowed
@@ -447,7 +447,7 @@ async function summarizeInnings(matchId, inningsNumber) {
           },
           { role: 'user', content: JSON.stringify(base.highlights) },
         ],
-        { maxTokens: 160 },
+        { maxTokens: 512 },
       );
       const parsed = JSON.parse(content.match(/\[[\s\S]*\]/)?.[0] ?? '');
       if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((h) => typeof h === 'string' && h.trim())) {

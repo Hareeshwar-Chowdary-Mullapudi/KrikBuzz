@@ -14,8 +14,11 @@ export function createMatchSocket({ matchId, onMessage, onStatus }) {
 
   function connect() {
     if (closedByUser) return
+    // In split-origin production (e.g. Vercel + Render), set VITE_WS_URL to
+    // wss://<your-backend>.onrender.com/ws. Locally it uses the Vite proxy.
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
-    ws = new WebSocket(`${proto}://${window.location.host}/ws?matchId=${matchId}&since=${lastSeq}`)
+    const wsBase = (import.meta.env.VITE_WS_URL || `${proto}://${window.location.host}/ws`).replace(/\/+$/, '')
+    ws = new WebSocket(`${wsBase}?matchId=${matchId}&since=${lastSeq}`)
 
     ws.onopen = () => {
       attempts = 0
