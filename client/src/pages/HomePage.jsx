@@ -4,7 +4,7 @@ import { Search } from 'lucide-react'
 import { api } from '../services/api'
 import { SERIES, SIM_MATCHES } from '../data/catalogue'
 import { FORMATS, TOURNAMENTS, bannerStyle } from '../data/teams'
-import { DEFAULT_FILTERS, DEMO_ID, TABS, apiCard, applyFilters, cardsForTab, formatDate, simCard } from '../lib/matches'
+import { DEFAULT_FILTERS, DEMO_ID, TABS, apiCard, applyFilters, cardsForTab, formatDate, isTestMatch, simCard } from '../lib/matches'
 import FeaturedMatch from '../components/FeaturedMatch'
 import MatchCard from '../components/MatchCard'
 import PointsPanel from '../components/PointsTable'
@@ -73,6 +73,7 @@ const selectClass = 'rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 tex
 
 export default function HomePage() {
   const [apiMatches, setApiMatches] = useState(null)
+  const [firstInnings, setFirstInnings] = useState(null) // the demo's, during a chase
   const [cachedAt, setCachedAt] = useState(null)
   const [error, setError] = useState(null)
   const [now, setNow] = useState(() => Date.now())
@@ -82,8 +83,12 @@ export default function HomePage() {
   const load = useCallback(() => {
     api
       .listMatches()
-      .then((data) => {
-        setApiMatches(data.matches)
+      .then(async (data) => {
+        const chasing = data.matches.find((m) => m.id === DEMO_ID)?.scorecard?.innings === 2
+        const first = chasing ? await api.getScorecard(DEMO_ID, 1).catch(() => null) : null
+        // A cached first innings may belong to an earlier demo cycle.
+        setFirstInnings(first && !first.__cachedAt ? first.scorecard : null)
+        setApiMatches(data.matches.filter((m) => !isTestMatch(m)))
         setCachedAt(data.__cachedAt ?? null)
         setError(null)
       })
@@ -102,8 +107,13 @@ export default function HomePage() {
   }, [load])
 
   const cards = useMemo(
-    () => [...(apiMatches ?? []).map(apiCard), ...SIM_MATCHES.map((m) => simCard(m, now))],
-    [apiMatches, now],
+    () => [
+      ...(apiMatches ?? []).map((m) =>
+        apiCard(m, { firstInnings: m.id === DEMO_ID ? firstInnings : null, stale: Boolean(cachedAt) }),
+      ),
+      ...SIM_MATCHES.map((m) => simCard(m, now)),
+    ],
+    [apiMatches, firstInnings, cachedAt, now],
   )
   const filtered = applyFilters(cards, filters)
   const visible = cardsForTab(filtered, filters.tab)
@@ -130,7 +140,7 @@ export default function HomePage() {
       <h1 className="sr-only">Cricket matches</h1>
       {cachedAt && (
         <p role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-300">
-          Offline — demo score last updated {new Date(cachedAt).toLocaleTimeString()}
+          Offline — demo score last updated {formatDate(cachedAt, true)}
         </p>
       )}
 

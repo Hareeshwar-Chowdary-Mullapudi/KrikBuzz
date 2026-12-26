@@ -6,10 +6,11 @@ const STATUS = {
   live: { pill: 'bg-red-500/15 text-red-300', dot: 'animate-pulse bg-red-400' },
   upcoming: { pill: 'bg-sky-500/15 text-sky-300', dot: 'bg-sky-400' },
   completed: { pill: 'bg-zinc-700/50 text-zinc-300', dot: 'bg-zinc-400' },
+  stale: { pill: 'bg-amber-500/15 text-amber-300', dot: 'bg-amber-400' },
 }
 
 export function StatusPill({ card }) {
-  const style = STATUS[card.tab]
+  const style = card.stale ? STATUS.stale : STATUS[card.tab]
   return (
     <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold ${style.pill}`}>
       <span aria-hidden className={`size-1.5 rounded-full ${style.dot}`} />

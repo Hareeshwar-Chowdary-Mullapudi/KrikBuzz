@@ -38,29 +38,43 @@ const API_STATUS = {
   UPCOMING: ['upcoming', 'UPCOMING'],
 }
 
-/** A match from the API. Its list entry only carries the current innings. */
-export function apiCard(match) {
+/** Matches left behind by the server's test scripts (see server/scripts). */
+const TEST_IDS = /^(?:verify-|resilience-test$|sim-verify$|ui-completed$)/
+export const isTestMatch = (match) => TEST_IDS.test(match.id)
+
+/**
+ * A match from the API. Its list entry only carries the current innings, so
+ * the first innings of a chase is passed separately. `stale` marks a score
+ * from the offline cache, which must not be presented as live.
+ */
+export function apiCard(match, { firstInnings = null, stale = false } = {}) {
   const isDemo = match.id === DEMO_ID
   const [tab, statusLabel] = API_STATUS[match.status] ?? API_STATUS.UPCOMING
   const card = match.scorecard
   const battingSecond = card?.innings === 2
-  const side = (name, short, batting) => ({
-    ...(TEAMS[short] ?? { colors: ['#3f3f46', '#a1a1aa', '#ffffff'] }),
-    name: name ?? 'TBC',
-    short: short ?? '?',
-    score: batting && card && tab !== 'upcoming' ? `${card.runs}/${card.wickets}` : null,
-    overs: batting && card && tab !== 'upcoming' ? card.overs : null,
-    batting: batting && tab === 'live',
-    won: false,
-  })
+  const started = card && tab !== 'upcoming'
+  const side = (name, short, batting) => {
+    const own = !started ? null : batting ? card : battingSecond ? firstInnings : null
+    return {
+      ...(TEAMS[short] ?? { colors: ['#3f3f46', '#a1a1aa', '#ffffff'] }),
+      name: name ?? 'TBC',
+      short: short ?? '?',
+      score: own ? inningsText(own) : null,
+      overs: own ? own.overs : null,
+      batting: batting && match.status === 'LIVE',
+      won: match.status === 'COMPLETED' && Boolean(name) && (match.result ?? '').startsWith(`${name} won`),
+    }
+  }
+  const need = battingSecond && firstInnings ? firstInnings.runs + 1 - card.runs : 0
+  const liveNote = card && (need > 0 ? `${match.teamB} need ${need} run${need === 1 ? '' : 's'} · CRR ${card.runRate}` : `CRR ${card.runRate}`)
   return {
     id: match.id, simulated: false, isDemo, tournament: 'demo', seriesId: null,
     seriesName: match.name ?? 'KrikBuzz match', season: new Date(match.createdAt).getFullYear(), format: 'T20', stage: null,
     // The demo replays for ever: it stays under Live during the short break
     // between a result and the next cycle.
     tab: isDemo ? 'live' : tab,
-    statusLabel, venue: match.venue, date: Date.parse(match.createdAt),
-    note: match.status === 'COMPLETED' ? match.result : card && tab === 'live' ? `CRR ${card.runRate}` : null,
+    statusLabel: stale ? 'LAST KNOWN' : statusLabel, stale, venue: match.venue, date: Date.parse(match.createdAt),
+    note: match.status === 'COMPLETED' ? match.result : tab === 'live' ? liveNote : null,
     a: side(match.teamA, match.teamAShort, !battingSecond),
     b: side(match.teamB, match.teamBShort, battingSecond),
   }

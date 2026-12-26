@@ -152,7 +152,7 @@ export default function ScorecardPage() {
 
       {cachedAt && (
         <p role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-300">
-          Offline — scorecard last updated {new Date(cachedAt).toLocaleTimeString()}
+          Offline — scorecard last updated {new Date(cachedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
         </p>
       )}
 

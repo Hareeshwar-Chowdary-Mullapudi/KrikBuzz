@@ -46,7 +46,7 @@ export default function FeaturedMatch({ card, loading, error, onRetry }) {
             </div>
             <p className="mt-3 text-center text-sm font-medium text-amber-200">
               {card.note}
-              {card.statusLabel === 'COMPLETED' && ' · next match starts shortly'}
+              {!card.stale && card.statusLabel === 'COMPLETED' && ' · next match starts shortly'}
             </p>
           </>
         ) : (

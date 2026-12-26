@@ -319,7 +319,7 @@ Run on one Windows machine with Node 24 and a local PostgreSQL 18:
 | `verify-resilience.js` | Slow clients, database outage, AI outage | 13 passed |
 | `verify-regressions.js` | Prediction cycles, chat over WebSocket, dropped clients, AI number checks, restarts during breaks | 36 passed |
 | `load-ws.js` | 50 clients, see below | 14 passed |
-| `verify-catalogue.js` | Simulated match catalogue | 30 passed |
+| `verify-catalogue.js` | Simulated match catalogue, filters and demo card | 34 passed |
 | **Total** | | **261 passed** |
 
 **50-client WebSocket test** (4 minutes, plus one replaying and one stalled

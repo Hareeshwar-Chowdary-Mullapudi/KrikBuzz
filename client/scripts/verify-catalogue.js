@@ -4,7 +4,7 @@
  */
 import { SERIES, SIM_MATCHES, SIM_BALL_MS, buildCatalogue, isSimId, matchState } from '../src/data/catalogue.js'
 import { FORMATS, TEAMS, TOURNAMENTS } from '../src/data/teams.js'
-import { DEFAULT_FILTERS, TABS, apiCard, applyFilters, cardsForTab, simCard } from '../src/lib/matches.js'
+import { DEFAULT_FILTERS, TABS, apiCard, applyFilters, cardsForTab, isTestMatch, simCard } from '../src/lib/matches.js'
 
 let failed = 0
 function check(name, ok, detail = '') {
@@ -71,6 +71,12 @@ const all = [demo, ...cards]
 const run = (f) => applyFilters(all, { ...DEFAULT_FILTERS, ...f })
 check('demo leads the Live tab even between cycles', cardsForTab(all, 'live')[0].id === 'demo')
 check('demo score belongs to the batting side', demo.b.score === '150/4' && demo.a.score === null)
+const chase = { id: 'demo', status: 'LIVE', teamA: 'India', teamB: 'Australia', teamAShort: 'IND', teamBShort: 'AUS', createdAt: '2026-12-20T00:00:00Z', scorecard: { runs: 84, wickets: 2, overs: '8.2', runRate: 10.08, innings: 2 } }
+const chaseCard = apiCard(chase, { firstInnings: { runs: 170, wickets: 10, overs: '19.4' } })
+check('chase shows both innings and runs needed', chaseCard.a.score === '170' && chaseCard.b.score === '84/2' && chaseCard.note.startsWith('Australia need 87 runs'), JSON.stringify(chaseCard))
+check('demo winner is taken from the result', demo.a.won && !demo.b.won)
+check('cached score is never labelled LIVE', apiCard(chase, { stale: true }).statusLabel === 'LAST KNOWN' && chaseCard.statusLabel === 'LIVE')
+check('server test matches are hidden, real ones are not', ['verify-ai', 'resilience-test', 'sim-verify', 'ui-completed'].every((id) => isTestMatch({ id })) && !isTestMatch({ id: 'demo' }))
 check('tabs partition all matches', TABS.reduce((n, t) => n + cardsForTab(all, t.id).length, 0) === all.length)
 for (const s of ['2026', '2025', '2024']) check(`season ${s}`, run({ season: s }).length > 0 && run({ season: s }).every((c) => String(c.season) === s))
 for (const f of FORMATS) check(`format ${f}`, run({ format: f }).every((c) => c.format === f))

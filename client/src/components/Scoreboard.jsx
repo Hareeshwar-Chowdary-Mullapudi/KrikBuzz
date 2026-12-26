@@ -33,7 +33,7 @@ export default function Scoreboard({ match, balls, status, target, maxOvers = 20
 
   // Offline PWA mode: data came from the local cache — say exactly how old.
   const offlineNote = cachedAt
-    ? `Offline — scores last updated ${new Date(cachedAt).toLocaleTimeString()}`
+    ? `Offline — scores last updated ${new Date(cachedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
     : null
 
   const battingTeam = innings === 2 ? (match?.teamB ?? 'Team B') : (match?.teamA ?? 'Team A')
