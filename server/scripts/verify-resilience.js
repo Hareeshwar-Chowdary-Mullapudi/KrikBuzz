@@ -15,6 +15,7 @@
  * (Duplicate-simulator prevention is covered by verify-simulator.js.)
  * Run with: node scripts/verify-resilience.js
  */
+require('./local-db-only');
 process.env.WS_MAX_BUFFERED_BYTES = '1024'; // tiny guard threshold for test A
 process.env.LLM_PROVIDER = 'groq'; // + invalid key -> every call fails (test C)
 process.env.LLM_API_KEY = 'invalid-key-for-resilience-test';
@@ -51,7 +52,7 @@ async function testSlowConsumer() {
   await new Promise((r) => server.listen(0, r));
   const port = server.address().port;
 
-  const url = `ws://localhost:${port}/ws?matchId=demo&since=0`;
+  const url = `ws://localhost:${port}/ws?matchId=demo&since=999999999`; // no replay, only the balls sent below;
   const healthy = new WebSocket(url);
   const stalled = new WebSocket(url);
   const healthyBalls = [];
@@ -63,8 +64,8 @@ async function testSlowConsumer() {
     if (msg.type === 'ball' && msg.ball?.id?.startsWith('fake-')) healthyBalls.push(msg.seq);
   });
   stalled.on('close', () => { stalledClosed = true; });
-  await new Promise((r) => healthy.on('open', r));
-  await new Promise((r) => stalled.on('open', r));
+  // Listen on both before waiting: the second may open during the first wait.
+  await Promise.all([healthy, stalled].map((ws) => new Promise((r) => ws.on('open', r))));
   stalled._socket.pause(); // never reads — buffers grow server-side
 
   // Wait for both clients to finish replay (join the live fan-out), then

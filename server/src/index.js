@@ -26,9 +26,12 @@ async function main() {
     }
   }
 
-  const shutdown = () => {
-    simulator.stop();
-    server.close(() => process.exit(0));
+  const shutdown = async () => {
+    // Open WebSockets keep server.close() waiting, so exit once the simulator
+    // has released the match; clients reconnect and replay what they missed.
+    server.close();
+    await simulator.stop().catch((err) => console.error('[simulator] stop failed:', err.message));
+    process.exit(0);
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

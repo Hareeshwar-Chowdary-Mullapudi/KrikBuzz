@@ -1,6 +1,8 @@
 const env = require('../config/env');
 const prisma = require('../config/prisma');
 const ballService = require('./ball.service');
+const { composeCommentary, checkCommentary, createLineMemory } = require('./commentary');
+const { inventedNumbers, restates } = require('./grounding');
 
 /**
  * AI service (M6) — single seam for all LLM work:
@@ -30,7 +32,7 @@ const GROQ_TIMEOUT_MS = parseInt(process.env.LLM_TIMEOUT_MS || '5000', 10);
  * Call Groq's chat completions API. Throws on network/HTTP/parse failure —
  * callers decide whether to fall back (never let AI downtime break live features).
  */
-async function callGroq(messages, { maxTokens = 64 } = {}) {
+async function callGroq(messages, { maxTokens = 64, temperature = 0 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
   try {
@@ -44,13 +46,13 @@ async function callGroq(messages, { maxTokens = 64 } = {}) {
       body: JSON.stringify({
         model: env.llm.model || 'qwen/qwen3.8-27b',
         messages,
-        temperature: 0,
+        temperature,
         max_tokens: maxTokens,
       }),
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`Groq HTTP ${res.status}: ${body.slice(0, 200)}`);
+      throw Object.assign(new Error(`Groq HTTP ${res.status}: ${body.slice(0, 200)}`), { status: res.status });
     }
     const data = await res.json();
     const content = data.choices?.[0]?.message?.content;
@@ -68,189 +70,216 @@ function parseJsonObject(text) {
   return JSON.parse(match[0]);
 }
 
-/**
- * Match situation at the moment of a delivery — score, overs and chase
- * math from verified DB data, so commentary can be specific, not generic.
- */
-async function buildSituation(matchId) {
-  const summary = await ballService.getLiveSummary(matchId);
-  const sim = await prisma.simulatorState.findUnique({
-    where: { matchId },
-    select: { target: true },
-  });
-  const target = summary.innings === 2 ? (sim?.target ?? null) : null;
-  const ballsLeft = target != null ? Math.max(env.maxOvers * 6 - summary.legalBalls, 0) : null;
-  return {
-    innings: summary.innings,
-    score: `${summary.runs}/${summary.wickets}`,
-    overs: summary.overs,
-    target,
-    runsRequired: target != null ? Math.max(target - summary.runs, 0) : null,
-    ballsLeft,
-  };
+/** matchId -> recent commentary lines, so no line is repeated in a match. */
+const lineMemories = new Map();
+
+/** Loads recent lines once per match, so a restart does not cause repeats. */
+function getLineMemory(matchId) {
+  if (!lineMemories.has(matchId)) {
+    const memory = createLineMemory();
+    const loaded = prisma.commentary
+      .findMany({
+        where: { ball: { matchId } },
+        orderBy: { ball: { seq: 'desc' } },
+        take: 300,
+        select: { text: true },
+      })
+      .then((rows) => rows.reverse().forEach((r) => memory.add(r.text)))
+      .catch((err) => console.error('[ai] could not load recent commentary:', err.message))
+      .then(() => memory);
+    lineMemories.set(matchId, loaded);
+  }
+  return lineMemories.get(matchId);
+}
+
+const COMMENTARY_PROMPT =
+  'You are an experienced TV cricket commentator. Describe one delivery, given as JSON, in one ' +
+  'or two short sentences (max 30 words in total).\n' +
+  'Cover the length and line, then any movement or bounce, then the shot and the result. ' +
+  'Sound natural and authoritative, not breathless. Vary sentence structure.\n' +
+  'Rules:\n' +
+  '- Use only details present in the JSON, keeping its cricket terms. If a field is missing, ' +
+  'leave that detail out. Never add swing, seam, spin, pace, bounce, fielders, placement or crowd.\n' +
+  '- State the result: the runs, extra or dismissal.\n' +
+  '- Never mention the score, target, over number, milestones or earlier deliveries.\n' +
+  '- Name only the bowler and batter given.\n' +
+  '- Do not reuse the wording of "recentLines".\n' +
+  'Reply with the commentary only: no quotes, emojis or hashtags.';
+
+// After a rate-limit reply, use composed lines for a while instead of
+// spending every ball on a request that will be refused.
+const RATE_LIMIT_PAUSE_MS = 30_000;
+let groqPausedUntil = 0;
+
+// A match has far more balls than a free Groq key has daily requests, so
+// commentary gets a fixed share, spread out over the match.
+const COMMENTARY_SPACING_MS = 15_000;
+const commentaryUse = { day: '', count: 0, last: 0 };
+
+/** Reserves one Groq request for commentary; false when its share is used. */
+function takeCommentarySlot() {
+  const limit = env.llm.commentaryDailyLimit;
+  if (limit <= 0) return true;
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  if (commentaryUse.day !== day) Object.assign(commentaryUse, { day, count: 0 });
+  if (commentaryUse.count >= limit || now - commentaryUse.last < COMMENTARY_SPACING_MS) return false;
+  commentaryUse.count += 1;
+  commentaryUse.last = now;
+  return true;
 }
 
 /**
- * Deterministic broadcast-style one-liner. Describes ONLY the attributes in
- * ball.meta (generated with the delivery) — never invents swing, shots or
- * direction. No full-score repetition: the score lives on the scoreboard and
- * in the end-of-over summary. Templates are rotated by seq for variety.
+ * Commentary for one ball -> { text, model }. Model output is used only if it
+ * passes checkCommentary and is not a repeat; otherwise the line is composed
+ * from the stored attributes, so every ball gets commentary.
  */
-function fallbackCommentary(ball) {
-  const m = ball.meta || {};
-  const v = ball.seq % 3; // cheap deterministic variety
-  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
-
-  const delivery = [m.line, m.length, m.movement].filter(Boolean).join(', ');
-  const where = delivery ? `${delivery} from ${ball.bowler}` : `${ball.bowler}`;
-
-  if (ball.isWicket) {
-    const how = m.shot ? ` — ${m.shot}` : '';
-    const tail = m.note ? `, ${m.note}` : '';
-    return [
-      `${ball.bowler} strikes! ${where},${how} and ${ball.batsman} has to go (${(ball.wicketKind || '').toLowerCase()})${tail}.`,
-      `Gone! ${where} does for ${ball.batsman}${how} (${(ball.wicketKind || '').toLowerCase()})${tail}.`,
-      `Wicket! ${ball.batsman} departs (${(ball.wicketKind || '').toLowerCase()})${how} — ${ball.bowler} is delighted${tail}.`,
-    ][v];
-  }
-  if (ball.extraType === 'WIDE') {
-    return m.line
-      ? `${ball.bowler} sprays it ${m.line} — wide called, the ball doesn't count.`
-      : `${ball.bowler} loses his line — wide called.`;
-  }
-  if (ball.extraType === 'NO_BALL') {
-    const bat = m.shot ? ` ${ball.batsman} gets ${ball.runs} with a ${m.shot}, and` : '';
-    return `${ball.bowler} oversteps — no ball!${bat} a free hit is coming.`;
-  }
-  if (ball.extraType === 'BYE' || ball.extraType === 'LEG_BYE') {
-    return `${where} — it beats everyone and they scamper through for ${ball.extras} ${(ball.extraType || '').toLowerCase().replace('_', ' ')}${ball.extras > 1 ? 's' : ''}.`;
-  }
-  if (ball.runs === 6) {
-    return m.shot
-      ? [
-          `SIX! ${where}, and ${ball.batsman} has ${m.shot} — that's huge!`,
-          `Maximum! ${ball.batsman} climbs into ${ball.bowler}, ${m.shot} for six.`,
-          `Into the stands! ${where}, ${m.shot} — ${ball.batsman} picked the bones out of that.`,
-        ][v]
-      : `${ball.batsman} launches ${ball.bowler} for SIX!`;
-  }
-  if (ball.runs === 4) {
-    return m.shot
-      ? [
-          `FOUR! ${where}, ${m.shot} by ${ball.batsman} — glorious.`,
-          `Cracking shot! ${ball.batsman} ${m.shot}, and it races away to the rope.`,
-          `Boundary! ${where} and ${ball.batsman} ${m.shot} — no need to run for those.`,
-        ][v]
-      : `Crunched away by ${ball.batsman} — four runs off ${ball.bowler}.`;
-  }
-  if (ball.runs > 0) {
-    return m.shot
-      ? cap(`${where}, ${m.shot} — ${ball.batsman} collects ${ball.runs}.`)
-      : `${ball.batsman} works ${ball.bowler} away for ${ball.runs}.`;
-  }
-  return m.shot
-    ? cap(
-        [
-          `${where}, ${m.shot} — no run.`,
-          `dot ball. ${where} — ${ball.batsman} ${m.shot}.`,
-          `${ball.bowler} keeps it tight: ${delivery || 'good stuff'}, ${m.shot}, nothing doing.`,
-        ][v],
-      )
-    : `Dot ball. ${ball.bowler} keeps the pressure on.`;
-}
-
-/**
- * One line of commentary for a ball, generated from the actual delivery
- * data and the verified match situation only. Groq failure/timeout falls
- * back to the deterministic line so commentary is never missing.
- */
-async function commentateBall(ball, situation = null) {
-  if (isConfigured() && env.llm.provider === 'groq') {
+async function generateCommentary(ball, memory) {
+  if (isConfigured() && env.llm.provider === 'groq' && Date.now() >= groqPausedUntil && takeCommentarySlot()) {
     try {
-      const line = await callGroq(
+      const output = await callGroq(
         [
-          {
-            role: 'system',
-            content:
-              'You are a TV cricket commentator. Write ONE vivid line (max 22 words) for the ' +
-              'delivery described as JSON. Describe the bowling line/length/movement and the ' +
-              'shot using ONLY the provided meta attributes — if a detail is not in the data, ' +
-              'do not mention it. Do NOT quote the full match score; reference the situation ' +
-              '(chase pressure, milestone) only when it truly adds meaning. Vary your phrasing. ' +
-              'No hashtags, no emojis.',
-          },
+          { role: 'system', content: COMMENTARY_PROMPT },
           {
             role: 'user',
             content: JSON.stringify({
-              over: `${ball.overNumber}.${ball.ballInOver}`,
               bowler: ball.bowler,
-              batsman: ball.batsman,
-              runs: ball.runs,
-              extras: ball.extras,
-              extraType: ball.extraType,
-              wicket: ball.isWicket ? ball.wicketKind : null,
-              delivery: ball.meta ?? null,
-              situation,
+              batter: ball.batsman,
+              runsOffBat: ball.runs,
+              extras: ball.extras || undefined,
+              extraType: ball.extraType || undefined,
+              dismissal: ball.isWicket ? ball.wicketKind : undefined,
+              delivery: ball.meta ?? undefined,
+              recentLines: memory.recent(4),
             }),
           },
         ],
-        { maxTokens: 256 },
+        { maxTokens: 256, temperature: 0.7 },
       );
-      const oneLine = line.split('\n').find((l) => l.trim())?.trim();
-      if (oneLine) return oneLine;
+      const text = output.trim().replace(/^"|"$/g, '').replace(/\s+/g, ' ');
+      const problem = memory.has(text) ? 'repeated line' : checkCommentary(text, ball);
+      if (!problem) {
+        memory.add(text);
+        return { text, model: env.llm.provider };
+      }
+      console.warn(`[ai] commentary for ball ${ball.seq} rejected (${problem}) — using composed line`);
     } catch (err) {
-      console.error(`[ai] Groq commentary failed (${err.message}) — using fallback`);
+      if (err.status === 429) groqPausedUntil = Date.now() + RATE_LIMIT_PAUSE_MS;
+      console.error(`[ai] Groq commentary failed (${err.message}) — using composed line`);
     }
   }
-  return fallbackCommentary(ball);
+  const text = composeCommentary(ball, memory.has);
+  memory.add(text);
+  return { text, model: 'fallback' };
+}
+
+/** Commentary text for a single ball, without match memory. */
+async function commentateBall(ball) {
+  return (await generateCommentary(ball, createLineMemory())).text;
 }
 
 /**
- * Fire-and-forget commentary pipeline: situation -> generate -> persist ->
- * broadcast. MUST never be awaited in the ball hot path — AI latency or
- * failure must not delay the scoreboard, the WebSocket fan-out, or the simulator.
+ * Fire-and-forget commentary pipeline: generate -> persist -> broadcast.
+ * MUST never be awaited in the ball hot path — AI latency or failure must
+ * not delay the scoreboard, the WebSocket fan-out, or the simulator.
  */
 function commentateAndBroadcast(hub, matchId, ball) {
   (async () => {
-    const situation = await buildSituation(matchId).catch(() => null);
-    const text = await commentateBall(ball, situation);
-    await ballService.saveCommentary(ball.id, text, isConfigured() ? env.llm.provider : 'fallback');
+    const memory = await getLineMemory(matchId);
+    const { text, model } = await generateCommentary(ball, memory);
+    await ballService.saveCommentary(ball.id, text, model);
     hub.broadcastEvent(matchId, { type: 'commentary', seq: ball.seq, ballId: ball.id, text });
   })().catch((err) => console.error('[ai] commentary pipeline failed:', err.message));
 }
 
 /**
- * Build the grounding context for Q&A — every number comes from PostgreSQL
- * (current demo cycle), never from the model's own knowledge.
+ * Grounding data for Q&A: every number comes from PostgreSQL (current demo
+ * cycle), never from the model's own knowledge.
+ * Returns { started, data, squad } — `data` is what the model sees.
  */
 async function buildMatchContext(matchId) {
-  const cycleStartSeq = await ballService.getCycleStartSeq(matchId);
-  const [innings1, innings2, stats1, stats2, latest] = await Promise.all([
+  const squadSelect = { select: { name: true, players: { select: { name: true } } } };
+  const [match, state] = await Promise.all([
+    prisma.match.findUnique({ where: { id: matchId }, include: { teamA: squadSelect, teamB: squadSelect } }),
+    prisma.simulatorState.findUnique({ where: { matchId }, select: { cycleStartSeq: true, target: true } }),
+  ]);
+  if (!match) throw Object.assign(new Error(`Match not found: ${matchId}`), { status: 404 });
+
+  const cycleStartSeq = state?.cycleStartSeq ?? 0;
+  const [innings1, innings2, stats1, stats2, latestStored] = await Promise.all([
     ballService.getScorecard(matchId, 1, cycleStartSeq),
     ballService.getScorecard(matchId, 2, cycleStartSeq),
     ballService.getPlayerStats(matchId, 1, cycleStartSeq),
     ballService.getPlayerStats(matchId, 2, cycleStartSeq),
     ballService.getLatestBall(matchId),
   ]);
-  const trim = (stats) => ({
-    batting: stats.batting.slice(0, 6).map((b) => ({ name: b.name, runs: b.runs, balls: b.ballsFaced, fours: b.fours, sixes: b.sixes, out: Boolean(b.dismissal) })),
-    bowling: stats.bowling.slice(0, 4).map((b) => ({ name: b.name, overs: b.overs, wickets: b.wickets, runsConceded: b.runsConceded, economy: b.economy })),
+  const latest = latestStored?.seq > cycleStartSeq ? latestStored : null;
+  const target = state?.target ?? null;
+  const describe = (card, stats, batting, bowling) => ({
+    battingTeam: batting.name,
+    bowlingTeam: bowling.name,
+    ...card,
+    batting: stats.batting.map((b) => ({ name: b.name, runs: b.runs, balls: b.ballsFaced, fours: b.fours, sixes: b.sixes, out: Boolean(b.dismissal) })),
+    bowling: stats.bowling.map((b) => ({ name: b.name, overs: b.overs, wickets: b.wickets, runsConceded: b.runsConceded, economy: b.economy })),
   });
+  const chasing = latest?.inningsNumber === 2;
   return {
-    innings1: { ...innings1, ...trim(stats1) },
-    innings2: innings2.legalBalls > 0 ? { ...innings2, ...trim(stats2) } : 'not started',
-    lastBall: latest
-      ? { over: `${latest.overNumber}.${latest.ballInOver}`, bowler: latest.bowler, batsman: latest.batsman, runs: latest.runs, wicket: latest.isWicket }
-      : 'none yet',
+    started: Boolean(latest),
+    squad: [...match.teamA.players, ...match.teamB.players].map((p) => p.name),
+    data: {
+      status: match.status,
+      result: match.result ?? 'not decided yet',
+      oversPerInnings: env.maxOvers,
+      innings1: describe(innings1, stats1, match.teamA, match.teamB),
+      innings2: chasing ? describe(innings2, stats2, match.teamB, match.teamA) : 'not started',
+      chase: target
+        ? {
+            target,
+            runsRequired: Math.max(target - innings2.runs, 0),
+            ballsRemaining: Math.max(env.maxOvers * 6 - innings2.legalBalls, 0),
+          }
+        : 'no target set yet',
+      lastBall: latest
+        ? { over: `${latest.overNumber}.${latest.ballInOver}`, bowler: latest.bowler, batsman: latest.batsman, runs: latest.runs, extras: latest.extras, wicket: latest.isWicket }
+        : 'none yet',
+    },
   };
 }
 
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** Batting and bowling figures of one player, or a plain "not yet". */
+function describePlayer(name, data) {
+  const innings = [data.innings2, data.innings1].filter((i) => i !== 'not started');
+  const bat = innings.flatMap((i) => i.batting).find((b) => b.name === name);
+  const bowl = innings.flatMap((i) => i.bowling).find((b) => b.name === name);
+  const lines = [];
+  if (bat) lines.push(`${name} has scored ${plural(bat.runs, 'run')} off ${plural(bat.balls, 'ball')}${bat.out ? ' and is out' : ''}.`);
+  if (bowl) lines.push(`${name} has taken ${plural(bowl.wickets, 'wicket')} for ${plural(bowl.runsConceded, 'run')} in ${bowl.overs} overs.`);
+  return lines.join(' ') || `${name} has not batted or bowled yet in this match.`;
+}
+
 /** Deterministic answers for common questions — used when Groq is unset/fails. */
-function fallbackAnswer(question, ctx) {
+function fallbackAnswer(question, { data, squad }) {
   const q = question.toLowerCase();
-  const current = ctx.innings2 !== 'not started' ? ctx.innings2 : ctx.innings1;
-  if (current.legalBalls === 0) {
-    return 'No balls have been bowled yet in this match — ask me again once play begins.';
+  const current = data.innings2 !== 'not started' ? data.innings2 : data.innings1;
+
+  // Only this match is stored, so nothing about careers or other matches.
+  if (/\b(?:career|all[- ]time|ever|records?|previous|last (?:match|game|year|season))\b/.test(q)) {
+    return 'Sorry, I only have data for this match, not for careers or other matches.';
+  }
+
+  const words = new Set(q.replace(/'s\b/g, '').split(/[^a-z-]+/));
+  const named = squad.filter((name) => words.has(name.split(' ').pop().toLowerCase()));
+  if (named.length > 0) return named.map((name) => describePlayer(name, data)).join(' ');
+
+  if (/target|chas|required|need/.test(q)) {
+    return data.chase.target
+      ? `The target is ${data.chase.target}: ${plural(data.chase.runsRequired, 'run')} needed from ${plural(data.chase.ballsRemaining, 'ball')}.`
+      : 'No target has been set yet — the first innings is still going on.';
+  }
+  if (/who won|winner|result/.test(q)) {
+    return data.status === 'COMPLETED' ? `${data.result}.` : 'The match has not finished yet.';
   }
   if (/top scorer|most runs|highest scorer|best batsman/.test(q)) {
     const top = current.batting[0];
@@ -279,8 +308,12 @@ function fallbackAnswer(question, ctx) {
  */
 async function askMatch(matchId, question) {
   const ctx = await buildMatchContext(matchId);
+  if (!ctx.started) {
+    return 'No balls have been bowled yet in this match — ask me again once play begins.';
+  }
 
   if (isConfigured() && env.llm.provider === 'groq') {
+    const data = JSON.stringify(ctx.data);
     try {
       const answer = await callGroq(
         [
@@ -290,21 +323,37 @@ async function askMatch(matchId, question) {
               'You answer fan questions about a live cricket match using ONLY the JSON match ' +
               'data provided below — every number and name must come from it. If the answer ' +
               'cannot be determined from the data, say you do not have that information. ' +
-              'Never invent statistics. Keep answers friendly and under 40 words.\n\n' +
-              `MATCH DATA:\n${JSON.stringify(ctx)}`,
+              'Never invent, estimate or calculate statistics. Keep answers friendly and under 40 words.\n\n' +
+              `MATCH DATA:\n${data}`,
           },
           { role: 'user', content: question },
         ],
         { maxTokens: 320 },
       );
       const clean = answer.trim();
-      if (clean) return clean;
+      const invented = inventedNumbers(clean, data);
+      if (clean && invented.length === 0) return clean;
+      console.warn(`[ai] Ask answer rejected (not in match data: ${invented.join(', ')}) — using stored data`);
     } catch (err) {
       console.error(`[ai] Groq ask failed (${err.message}) — using grounded fallback`);
     }
   }
   return fallbackAnswer(question, ctx);
 }
+
+/**
+ * Words and threats blocked without asking the model. Deliberately short and
+ * unambiguous: Groq handles anything that depends on context.
+ */
+const BLOCKED_CHAT = [
+  /\b(?:mother)?f+u+c+k\w*/i,
+  /\b(?:bull)?shit\w*/i,
+  /\b(?:bitch|bastard|cunt|whore|slut|asshole|arsehole|wanker|dickhead|retard)(?:e?s)?\b/i,
+  /\b(?:nigg(?:er|a)|faggot|paki|chink)s?\b/i,
+  /\b(?:chutiy|madarchod|bhe?nchod|behenchod|bhosdi|gandu|randi)\w*/i,
+  /\b(?:kill yourself|kys|go die|i(?:'ll| will) kill you)\b/i,
+  /\bhate\s+(?:\w+\s+){0,5}you\b/i,
+];
 
 /**
  * Chat moderation. Returns { allowed, reason? }.
@@ -318,8 +367,7 @@ async function askMatch(matchId, question) {
  *     still catches the worst cases.
  */
 async function moderateChat(text) {
-  const banned = /\b(abuse|hate|kill yourself|slur)\b/i;
-  if (banned.test(text)) {
+  if (BLOCKED_CHAT.some((pattern) => pattern.test(text))) {
     return { allowed: false, reason: 'Message blocked by moderation' };
   }
 
@@ -429,10 +477,18 @@ function ordinalSuffix(n) {
  * Innings summary with EXACTLY three highlights. Facts come from
  * buildHighlights (stored data only); when Groq is configured it merely
  * re-words those facts, and its output is accepted only if it returns
- * exactly three non-empty strings — otherwise the deterministic lines stand.
+ * exactly three strings that keep every number and player — otherwise the
+ * deterministic lines stand. Re-worded lines are reused until the data
+ * changes, so opening the scorecard does not cost a request each time.
  */
+const summaryCache = new Map(); // "matchId:innings" -> { facts, summary }
+
 async function summarizeInnings(matchId, inningsNumber) {
   const base = await buildHighlights(matchId, inningsNumber);
+  const cacheKey = `${matchId}:${inningsNumber}`;
+  const facts = JSON.stringify(base);
+  const cached = summaryCache.get(cacheKey);
+  if (cached?.facts === facts) return cached.summary;
 
   if (isConfigured() && env.llm.provider === 'groq') {
     try {
@@ -450,10 +506,12 @@ async function summarizeInnings(matchId, inningsNumber) {
         { maxTokens: 512 },
       );
       const parsed = JSON.parse(content.match(/\[[\s\S]*\]/)?.[0] ?? '');
-      if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((h) => typeof h === 'string' && h.trim())) {
-        return { innings: inningsNumber, score: base.score, overs: base.overs, highlights: parsed.map((h) => h.trim()), provider: 'groq' };
+      if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((h, i) => typeof h === 'string' && restates(h, base.highlights[i]))) {
+        const summary = { innings: inningsNumber, score: base.score, overs: base.overs, highlights: parsed.map((h) => h.trim()), provider: 'groq' };
+        summaryCache.set(cacheKey, { facts, summary });
+        return summary;
       }
-      console.error('[ai] Groq summary did not return exactly 3 highlights — using fallback');
+      console.warn('[ai] Groq summary rejected (not 3 lines, or facts changed) — using fallback');
     } catch (err) {
       console.error(`[ai] Groq summary failed (${err.message}) — using fallback`);
     }

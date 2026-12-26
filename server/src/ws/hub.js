@@ -9,6 +9,8 @@ const HEARTBEAT_MS = parseInt(process.env.WS_HEARTBEAT_MS || '30000', 10);
 // ?since= and replay what it missed. One slow fan must never grow server
 // memory or delay the fan-out for everyone else.
 const MAX_BUFFERED_BYTES = parseInt(process.env.WS_MAX_BUFFERED_BYTES || '1048576', 10);
+// Clients never send application data, so anything large is abuse.
+const MAX_CLIENT_MESSAGE_BYTES = 4096;
 
 /**
  * WebSocket hub — fans out every ball to every connected fan of a match (M3).
@@ -29,7 +31,7 @@ const MAX_BUFFERED_BYTES = parseInt(process.env.WS_MAX_BUFFERED_BYTES || '104857
  */
 
 function createHub() {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_CLIENT_MESSAGE_BYTES });
 
   /** matchId -> Set<ws> */
   const rooms = new Map();
@@ -117,6 +119,9 @@ function createHub() {
     ws.on('pong', () => {
       ws.isAlive = true;
     });
+    // Attached before any await: the client can drop during lookup or replay.
+    ws.on('close', () => leave(ws));
+    ws.on('error', () => leave(ws));
 
     // Unknown match: say so and close cleanly instead of hanging.
     const match = await prisma.match.findUnique({ where: { id: matchId }, select: { id: true } });
@@ -133,6 +138,7 @@ function createHub() {
     // cycle should start the new one fresh.
     const cycleStart = await ballService.getCycleStartSeq(matchId);
     const effectiveSince = Math.max(since, cycleStart);
+    if (ws.readyState !== ws.OPEN) return; // dropped during the lookups
     const state = { replaying: true, queue: [], lastSent: effectiveSince };
     join(matchId, ws, state);
 
@@ -154,16 +160,15 @@ function createHub() {
       }
       client.queue = [];
       client.replaying = false;
-      send(ws, { type: 'caught_up', matchId, seq: client.lastSent });
+      send(ws, { type: 'caught_up', matchId, seq: client.lastSent, cycleStartSeq: cycleStart });
     } catch (err) {
       console.error('[ws] replay failed:', err.message);
       send(ws, { type: 'error', error: 'Failed to replay missed balls' });
-      client.queue = [];
-      client.replaying = false;
+      // Close instead of continuing with a gap: the client reconnects with
+      // its last seq and gets the missed balls then.
+      leave(ws);
+      ws.close(1011, 'replay failed');
     }
-
-    ws.on('close', () => leave(ws));
-    ws.on('error', () => leave(ws));
   }
 
   /** Attach to an existing HTTP server, only upgrading /ws requests. */

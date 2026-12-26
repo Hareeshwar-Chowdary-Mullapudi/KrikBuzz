@@ -29,3 +29,33 @@ export function ballLabel(ball) {
 export function overLabel(ball) {
   return `${ball.overNumber - 1}.${ball.ballInOver}`
 }
+
+const surname = (name) => (name ?? '').replace(/^(?:[A-Z]\.\s*)+/, '')
+
+/**
+ * One-line account of a completed over, computed from its stored balls:
+ * runs, wickets, who hit the boundaries and who was dismissed.
+ */
+export function overSummary(balls) {
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+  const runs = balls.reduce((sum, b) => sum + b.runs + b.extras, 0)
+  const wickets = balls.filter((b) => b.isWicket)
+  const boundaries = (value) => {
+    const counts = new Map()
+    for (const b of balls) {
+      if (b.runs === value) counts.set(b.batsman, (counts.get(b.batsman) ?? 0) + 1)
+    }
+    return [...counts].map(([name, n]) => (n > 1 ? `${surname(name)} (${n})` : surname(name))).join(', ')
+  }
+
+  const parts = [
+    `${plural(runs, 'run')}${wickets.length ? ` and ${plural(wickets.length, 'wicket')}` : ''} from ${surname(balls[0]?.bowler)}'s over.`,
+  ]
+  if (boundaries(6)) parts.push(`Sixes: ${boundaries(6)}.`)
+  if (boundaries(4)) parts.push(`Fours: ${boundaries(4)}.`)
+  if (wickets.length) {
+    const out = wickets.map((b) => `${surname(b.batsman)} (${(b.wicketKind ?? 'out').toLowerCase().replace(/_/g, ' ')})`)
+    parts.push(`Out: ${out.join(', ')}.`)
+  }
+  return parts.join(' ')
+}

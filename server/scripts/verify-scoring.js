@@ -5,6 +5,7 @@
  * and that illegal delivery combinations are rejected.
  * Run with: node scripts/verify-scoring.js
  */
+require('./local-db-only');
 const prisma = require('../src/config/prisma');
 const ballService = require('../src/services/ball.service');
 const scoring = require('../src/services/scoring.service');

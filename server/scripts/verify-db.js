@@ -3,6 +3,7 @@
  * Exercises every model, relation and unique constraint, then cleans up.
  * Run with: node scripts/verify-db.js
  */
+require('./local-db-only');
 const prisma = require('../src/config/prisma');
 const authService = require('../src/services/auth.service');
 const ballService = require('../src/services/ball.service');

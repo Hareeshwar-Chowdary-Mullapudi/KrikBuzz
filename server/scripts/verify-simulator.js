@@ -9,6 +9,7 @@
  *   - a stopped simulator resumes correctly (restart recovery)
  * Run with: node scripts/verify-simulator.js
  */
+require('./local-db-only');
 process.env.SIM_MAX_OVERS = '1'; // must be set before the simulator module loads
 
 const prisma = require('../src/config/prisma');
@@ -88,9 +89,9 @@ async function main() {
   // Result consistency with the chase figures in the event
   const chase = result.chase;
   let expected;
-  if (chase.runs >= result.target) expected = 'wickets';
+  if (chase.runs >= result.target) expected = 'wicket';
   else if (chase.runs === result.target - 1) expected = 'tied';
-  else expected = 'runs';
+  else expected = 'run';
   check('result: outcome consistent with chase figures', result.result.includes(expected),
     `"${result.result}" vs chase ${chase.runs}/${chase.wickets}, target ${result.target}`);
 
@@ -119,7 +120,7 @@ async function main() {
 
   // Result text shape: "X won by N wickets" / "X won by N runs" / tie.
   check('result: text names a winner and a margin (or a tie)',
-    /won by \d+ (wickets|runs)$/.test(result.result) || /tied/i.test(result.result),
+    /won by (1 (wicket|run)|(?!1 )\d+ (wickets|runs))$/.test(result.result) || /tied/i.test(result.result),
     `"${result.result}"`);
 
   // --- New cycle: seq must NOT reset --------------------------------------------

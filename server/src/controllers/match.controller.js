@@ -40,6 +40,7 @@ async function getBalls(req, res, next) {
   try {
     const since = parseInt(req.query.since || '0', 10) || 0;
     const balls = await ballService.getBallsSince(req.params.id, since);
+    if (balls.length === 0) await matchService.getMatchRaw(req.params.id); // 404 for unknown matches
     res.json({ balls });
   } catch (err) {
     next(err);

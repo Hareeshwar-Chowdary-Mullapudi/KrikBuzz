@@ -83,13 +83,13 @@ erDiagram
 
 | Model | Key Fields & Constraints | Purpose |
 | --- | --- | --- |
-| `User` | `id`, `email` (unique), `passwordHash`, `name`, `role` (`FAN` \| `ADMIN`) | Authentication and server-enforced authorization |
+| `User` | `id`, `email` (unique), `password` (bcrypt hash), `name`, `role` (`FAN` \| `ADMIN`) | Authentication and server-enforced authorization |
 | `Team` & `Player` | `shortName` (unique), `battingOrder`, `role` | Seeded 11-player squads for India and Australia |
 | `Match` | `id`, `teamAId`, `teamBId`, `status` (`UPCOMING` \| `LIVE` \| `INNINGS_BREAK` \| `COMPLETED`), `result` | Match lifecycle and persisted final result text |
 | `Innings` & `Over` | `number`, `battingTeamId`, `bowlingTeamId` | Strict innings separation and over grouping |
 | `Ball` | `matchId`, `seq` (`@@unique([matchId, seq])`), `runs`, `extras`, `extraType`, `isLegal`, `isWicket`, `wicketKind`, `meta` | Ordered source of truth for scorecards, replay, and AI |
 | `Commentary` | `ballId` (unique), `text`, `model` | Async AI commentary line attached to a ball |
-| `Prediction` | `userId`, `matchId`, `inningsNumber`, `overNumber` (unique per fan/over), `bucket`, `points` | Per-over run-bucket predictions and auto-settlement |
+| `Prediction` | `userId`, `matchId`, `cycle`, `inningsNumber`, `overNumber` (unique per fan/over in each demo cycle), `bucket`, `points` | Per-over run-bucket predictions and auto-settlement |
 | `ChatMessage` | `matchId`, `userId`, `text`, `createdAt` | Moderated fan chat history |
 | `SimulatorState` | `matchId` (unique), `ownerId`, `heartbeatAt`, `cycle`, `cycleStartSeq`, `target`, `status` | Lease-based single-simulator lock and restart recovery |
 
@@ -150,10 +150,11 @@ flowchart TD
 ```
 
 - **Ask the match:** Answers only from stored scorecard and player stats;
-  unrelated questions are explicitly refused.
+  a model answer containing a number that is not in that data is replaced with one
+  built from the database. The check covers numbers, not which player they belong to.
 - **Innings summaries:** Computed from real DB stats (top scorer, best bowler,
   biggest over). Groq output is accepted only if it returns *exactly three*
-  non-empty strings; otherwise the deterministic lines are used.
+  strings that keep the same numbers and players; otherwise the deterministic lines are used.
 - **Chat moderation:** Runs a deterministic baseline abuse filter first, then
   optional Groq classification (failing open only after the baseline filter).
 
@@ -161,7 +162,7 @@ flowchart TD
 
 ## 5. Scaling to 100,000 Fans
 
-See [docs/scaling.md](docs/scaling.md) for full capacity math.
+This section is a plan: the current app runs as a single instance.
 
 ```mermaid
 flowchart TD
@@ -193,8 +194,8 @@ flowchart TD
 | Decision | Chosen Approach | Trade-off / Future Path |
 | --- | --- | --- |
 | **No Redis in current stack** | In-memory rate limits + single-node WS hub; Postgres `LISTEN/NOTIFY` documented as next step | Keeps setup simple (Node + Postgres only). Rate limits are per-instance until moved to Postgres/Redis. |
-| **Save-before-broadcast** | Commit ball to PostgreSQL before `hub.broadcastBall` | Adds ~5–15 ms DB write latency (well within 1 s budget; measured 37 ms avg) in exchange for strict replay consistency. |
+| **Save-before-broadcast** | Commit ball to PostgreSQL before `hub.broadcastBall` | Adds ~5–15 ms DB write latency (well within 1 s budget; measured 26 ms avg locally) in exchange for strict replay consistency. |
 | **Derived scorecards** | Compute scorecards from `Ball` rows scoped to `cycleStartSeq` | Zero risk of drifted counters; at 100k scale, materialize per-innings summary rows or cache on read replicas. |
-| **Deterministic AI fallbacks** | App works fully without an LLM API key; Groq only polishes verified facts | Slightly less varied prose without a key, but zero hallucinations and 100% uptime during LLM outages. |
+| **Deterministic AI fallbacks** | App works fully without an LLM API key; Groq only polishes verified facts | Slightly less varied prose without a key, but every feature keeps working during LLM outages. |
 | **Browser Notifications vs Web Push** | Opt-in `Notification` API + in-app toast on live wickets | Works with zero push-server infrastructure, but requires an open tab. True Web Push (`push` events for closed tabs) is a documented future upgrade. |
 | **In-app offline cache** | Service-worker app shell + timestamped `localStorage` cache (`__cachedAt`) | Simple, transparent staleness ("last updated …") with no IndexedDB complexity; full offline reload requires the production build (`vite build`). |

@@ -1,13 +1,22 @@
-import { Link, NavLink, Outlet } from 'react-router-dom'
+import { useEffect } from 'react'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
+import { isSimId } from '../data/catalogue'
 
 export default function Layout() {
   const { user, logout } = useAuth()
+  const { pathname } = useLocation()
+  // Multi-column pages use the full width; forms and the live feed stay narrow.
+  const wide = pathname === '/' || isSimId(pathname.split('/')[2] ?? '')
+
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [pathname])
 
   return (
-    <div className="mx-auto flex min-h-svh w-full max-w-3xl flex-col">
+    <div className="flex min-h-svh w-full flex-col">
       <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
-        <nav className="flex items-center justify-between px-4 py-3" aria-label="Main">
+        <nav className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3" aria-label="Main">
           <Link to="/" className="flex items-center gap-2 text-lg font-bold tracking-tight">
             <span aria-hidden>🏏</span> KrikBuzz <span className="text-emerald-400">Live</span>
           </Link>
@@ -45,7 +54,7 @@ export default function Layout() {
         </nav>
       </header>
 
-      <main className="flex-1 px-4 py-4">
+      <main className={`mx-auto w-full flex-1 px-4 py-4 sm:py-6 ${wide ? 'max-w-7xl' : 'max-w-3xl'}`}>
         <Outlet />
       </main>
 

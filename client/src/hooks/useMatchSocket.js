@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
+import { api } from '../services/api'
 import { createMatchSocket } from '../services/socket'
+
+/** Stored messages plus live ones, without duplicates, oldest first. */
+function mergeChat(stored, live) {
+  const byId = new Map([...stored, ...live].map((m) => [m.id, m]))
+  return [...byId.values()]
+    .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
+    .slice(-100)
+}
 
 /**
  * Streams balls + chat for a match over the WS hub.
@@ -18,6 +27,8 @@ export function useMatchSocket(matchId) {
   // Seq of the most recent LIVE ball (after the replay's caught_up marker) —
   // 0 while everything we have is replayed history.
   const [liveSeq, setLiveSeq] = useState(0)
+  // Goes up after every reconnect, so pages can refetch what events they missed.
+  const [reconnects, setReconnects] = useState(0)
   const seenSeqs = useRef(new Set())
   const caughtUp = useRef(false)
 
@@ -31,6 +42,13 @@ export function useMatchSocket(matchId) {
     setMatchResult(null)
     setInningsSummary(null)
     setLiveSeq(0)
+    setReconnects(0)
+    let active = true
+    const loadChat = () =>
+      api
+        .getChat(matchId)
+        .then((d) => active && setChat((prev) => mergeChat(d.messages, prev)))
+        .catch(() => {}) // live chat still works without history
     setStatus('connecting')
 
     const socket = createMatchSocket({
@@ -38,7 +56,12 @@ export function useMatchSocket(matchId) {
       onStatus: setStatus,
       onMessage: (msg) => {
         if (msg.type === 'caught_up') {
+          // Drop balls of an earlier demo cycle kept from before a disconnect.
+          const start = msg.cycleStartSeq ?? 0
+          setBalls((prev) => (prev.some((b) => b.seq <= start) ? prev.filter((b) => b.seq > start) : prev))
+          if (caughtUp.current) setReconnects((n) => n + 1)
           caughtUp.current = true
+          loadChat()
         } else if (msg.type === 'ball' && !seenSeqs.current.has(msg.seq)) {
           seenSeqs.current.add(msg.seq)
           if (caughtUp.current) {
@@ -56,7 +79,7 @@ export function useMatchSocket(matchId) {
             return next
           })
         } else if (msg.type === 'chat') {
-          setChat((prev) => [...prev.slice(-99), msg.message])
+          setChat((prev) => mergeChat(prev, [msg.message]))
         } else if (msg.type === 'commentary') {
           // AI commentary arrives after the ball — attach it in place.
           setBalls((prev) =>
@@ -77,8 +100,11 @@ export function useMatchSocket(matchId) {
       },
     })
 
-    return () => socket.close()
+    return () => {
+      active = false
+      socket.close()
+    }
   }, [matchId])
 
-  return { status, balls, chat, overSettled, inningsBreak, matchResult, inningsSummary, liveSeq }
+  return { status, balls, chat, overSettled, inningsBreak, matchResult, inningsSummary, liveSeq, reconnects }
 }

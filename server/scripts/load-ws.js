@@ -104,6 +104,12 @@ async function main() {
   });
   const latestSeq = latest?.seq ?? 0;
   console.log(`Latest seq at start: ${latestSeq}`);
+  // Replay covers the current cycle only, which may have fewer than 20 balls yet.
+  const startState = await prisma.simulatorState.findUnique({
+    where: { matchId: MATCH_ID },
+    select: { cycleStartSeq: true },
+  });
+  const replayFrom = Math.max(1, latestSeq - 19, startState.cycleStartSeq + 1);
 
   // 50 live clients + 1 reconnecting client replaying the last 20 balls
   // + 1 stalled client that never reads (slow-consumer resilience).
@@ -129,6 +135,11 @@ async function main() {
   chaosVictims.forEach((c) => c.ws.terminate()); // unclean drop — no close frame
   await wait(CHAOS_DOWN_MS);
 
+  // Read now: a cycle that starts later does not shorten what they should get.
+  const cycleStart = await prisma.simulatorState.findUnique({
+    where: { matchId: MATCH_ID },
+    select: { cycleStartSeq: true },
+  });
   const recovered = chaosVictims.map((c, i) => makeClient(`chaos-${i}`, dropSeqs[i]));
   await wait(DURATION_MS - CHAOS_AT_MS - CHAOS_DOWN_MS);
 
@@ -173,10 +184,10 @@ async function main() {
 
   console.log('\n-- Reconnect replay (static since) --');
   const replayExpected = [];
-  for (let s = Math.max(1, latestSeq - 19); s <= latestSeq; s += 1) replayExpected.push(s);
+  for (let s = replayFrom; s <= latestSeq; s += 1) replayExpected.push(s);
   const replayedGot = reconnector.seqs.filter((s) => s <= latestSeq);
   check(
-    'reconnect client replayed the missed 20 balls in order',
+    `reconnect client replayed the ${replayExpected.length} missed balls in order`,
     JSON.stringify(replayedGot) === JSON.stringify(replayExpected),
     `got ${replayedGot.length}/${replayExpected.length}`,
   );
@@ -188,10 +199,6 @@ async function main() {
   check('reconnect client received caught_up marker', reconnector.caughtUp);
 
   console.log('\n-- Chaos recovery (10 force-terminated clients) --');
-  const cycleStart = await prisma.simulatorState.findUnique({
-    where: { matchId: MATCH_ID },
-    select: { cycleStartSeq: true },
-  });
   const maxSeqNow = reference.seqs[reference.seqs.length - 1] ?? latestSeq;
   let chaosOk = true;
   for (let i = 0; i < recovered.length; i += 1) {

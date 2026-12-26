@@ -15,6 +15,7 @@ always-live demo match simulator.
 - [API Documentation](#api-documentation)
 - [Testing](#testing)
 - [Deployment](#deployment)
+- [Known Limitations](#known-limitations)
 - [AI Usage Log](#ai-usage-log)
 
 ---
@@ -23,7 +24,7 @@ always-live demo match simulator.
 
 KrikBuzz Live delivers a mobile-first live cricket experience backed by
 PostgreSQL and native WebSockets. A built-in simulator drives an always-live
-T20 demo match (India vs Australia) at one ball every 3 seconds, persisting
+T20 demo match (India vs Australia) at one ball every 3 seconds during play, persisting
 every delivery before broadcasting it so reconnecting clients can replay missed
 balls in exact order.
 
@@ -35,20 +36,25 @@ cleanly to deterministic fallbacks when no LLM API key is configured.
 
 ## Features & Status
 
+Last tested on 26 December 2026; see [Testing](#testing) for how and with what
+results.
+
 | Feature | Category | Status |
 | --- | --- | --- |
-| Live scoreboard (runs, wickets, overs, CRR, chase math, match result) | Mandatory | Complete & tested |
-| Ball-by-ball feed (grouped by over, extras, dismissals) | Mandatory | Complete & tested |
-| WebSocket fan-out (<1s) with reconnect & missed-ball replay | Mandatory | Complete & tested (52 clients) |
-| Over predictions, over locking, auto-settlement & leaderboard | Mandatory | Complete & tested |
-| Moderated fan chat with rate limiting | Mandatory | Complete & tested |
-| AI commentary & grounded "Ask the match" | Mandatory | Complete & tested |
-| Always-live T20 simulator with DB lease & cycle recovery | Mandatory | Complete & tested |
-| AI innings summary (exactly 3 highlights from real data) | Bonus | Complete & tested |
-| Wicket push notifications (opt-in Notification API + toast) | Bonus | Complete & browser-verified |
-| Offline PWA scorecard with "last updated" timestamp | Bonus | Complete & browser-verified |
-| Voice-based "Ask the match" (Web Speech API) | Bonus | Complete & browser-verified |
-| Redis pub/sub multi-instance fan-out | Future | Documented in `docs/scaling.md` |
+| Auth: signup, login, JWT, bcrypt, fan and admin roles | Mandatory | Tested |
+| Live scoreboard and ball-by-ball feed | Mandatory | Tested, checked in browser |
+| Cricket scoring from stored deliveries | Mandatory | Tested |
+| Always-live simulator with restart recovery | Mandatory | Tested; pauses between innings and matches ([limitations](#known-limitations)) |
+| WebSocket delivery, reconnect and missed-ball replay | Mandatory | Tested with 50 clients |
+| Over predictions and leaderboard | Mandatory | Tested, checked in browser |
+| Fan chat with rate limit and moderation | Mandatory | Tested; Groq moderation tested with stubbed replies only |
+| AI commentary and "Ask the match" | Mandatory | Tested with Groq off and stubbed; one live Ask answer checked |
+| Innings summary with three highlights | Bonus | Tested with Groq off and stubbed |
+| Simulated match centre (filters, tables, results) | Bonus | Data tested |
+| Wicket notifications | Bonus | Built; not retested in this round |
+| Offline PWA scorecard | Bonus | Built; not retested in this round |
+| Voice questions and spoken answers | Bonus | Built; not retested, needs a real microphone |
+| Redis pub/sub for several server instances | Future | Not built |
 
 ### Core Modules
 
@@ -61,13 +67,20 @@ cleanly to deterministic fallbacks when no LLM API key is configured.
   heartbeat monitoring, slow-consumer protection, and ordered missed-ball
   replay on reconnect (`?since=<seq>`).
 - **Predictions & Leaderboard:** Per-over run-bucket predictions, one entry per
-  fan per over, locked at over start, auto-settled on over completion, with a
-  live leaderboard.
+  fan per over in each demo cycle, locked at over start, auto-settled on over
+  completion (10 points exact, 3 adjacent), with a live leaderboard that adds up
+  all cycles.
 - **Moderated Fan Chat:** Authenticated chat with per-fan rate limiting (5
-  messages per 10 seconds) and two-layer AI + baseline abuse moderation.
+  messages per 10 seconds). A word filter always runs, then Groq when configured;
+  blocked messages get a 422 and are neither stored nor broadcast.
+- **Match Centre:** Live, Upcoming and Completed tabs with season, format,
+  tournament and text filters, recent results and points tables. Apart from
+  matches served by the API (such as `demo`), every match is **simulated** in
+  the client (`client/src/data/catalogue.js`) and labelled as such. Check with
+  `node scripts/verify-catalogue.js` in `client/`.
 - **AI Commentary & Ask the Match:** Asynchronous ball commentary that never
-  blocks scoring, plus grounded Q&A that refuses questions outside stored match
-  data.
+  blocks scoring, plus Q&A from stored match data. Model answers containing a
+  number that is not in that data are replaced with one built from the database.
 - **Always-Live Match Simulator:** Realistic T20 lifecycle (10 wickets / 20
   overs, innings break, chase, result persistence, automatic new cycle) with
   database-lease ownership to prevent duplicate simulators.
@@ -110,9 +123,9 @@ cleanly to deterministic fallbacks when no LLM API key is configured.
    reconnect with `/ws?matchId=<id>&since=<seq>`. Live balls arriving during
    replay are buffered per client and flushed with `seq` deduplication.
 3. **AI Grounding:** Facts are computed from PostgreSQL first; the LLM only
-   re-words verified data and falls back to deterministic output on any error
-   or invalid shape.
-4. **Scaling Path:** Stateless app replicas, PostgreSQL `LISTEN/NOTIFY` for
+   re-words verified data and falls back to deterministic output on any error,
+   invalid shape or number that is not in the data.
+4. **Scaling Path (not built):** Stateless app replicas, PostgreSQL `LISTEN/NOTIFY` for
    cross-instance fan-out, and read replicas for scorecards/leaderboards. Redis
    pub/sub is documented as a future improvement rather than a current
    dependency.
@@ -123,6 +136,8 @@ cleanly to deterministic fallbacks when no LLM API key is configured.
 KrikBuzz/
 ├── client/                     # React + Vite + Tailwind PWA
 │   ├── public/                 # manifest.webmanifest, sw.js, PWA icons
+│   ├── scripts/                # verify-catalogue.js
+│   ├── vercel.json             # Serves index.html for every route
 │   └── src/
 │       ├── components/         # Scoreboard, BallFeed, ChatPanel, AskPanel,
 │       │                       #   PredictionsPanel, InningsSummary, WicketAlerts
@@ -130,6 +145,7 @@ KrikBuzz/
 │       ├── hooks/              # useMatchSocket (live feed + reconnect replay)
 │       ├── context/            # AuthContext (JWT session)
 │       ├── services/           # api.js (fetch + offline cache), socket.js
+│       ├── data/               # Simulated match catalogue
 │       └── lib/                # Formatting and scorecard derivation helpers
 ├── server/                     # Express 5 + ws + Prisma API
 │   ├── prisma/                 # schema.prisma, migrations, seed.js
@@ -139,18 +155,15 @@ KrikBuzz/
 │       ├── middleware/         # JWT auth, role guards, rate limiter, errors
 │       ├── routes/             # /api/health, /api/auth, /api/matches
 │       ├── controllers/        # HTTP request handlers
-│       ├── validators/         # Zod request schemas
+│       ├── validation/         # Zod request schemas
 │       ├── services/           # scoring, ball, match, prediction, chat,
 │       │                       #   ai, simulator, auth
 │       └── ws/hub.js           # WebSocket rooms, replay, heartbeat, backpressure
-└── docs/
-    ├── architecture.md         # Mermaid diagrams and design deep-dives
-    ├── scaling.md              # Scaling path to 100,000 concurrent fans
-    └── test-report.md          # Full verification report and test results
+└── ARCHITECTURE.md             # Diagrams, data model, trade-offs, scaling
 ```
 
 For detailed diagrams, the full data model, trade-offs, and scaling analysis,
-see [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/scaling.md](docs/scaling.md).
+see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
@@ -169,7 +182,7 @@ npm install
 copy .env.example .env
 # Edit server/.env and set DATABASE_URL for your PostgreSQL instance
 
-npx prisma migrate dev
+npx prisma migrate deploy
 npm run prisma:seed
 npm run dev
 ```
@@ -215,6 +228,15 @@ Configure these in `server/.env` (see `server/.env.example`):
 | `LLM_API_KEY` | *(unset)* | API key for the configured LLM provider |
 | `LLM_MODEL` | `qwen/qwen3.8-27b` | Model identifier for Groq requests |
 | `LLM_TIMEOUT_MS` | `5000` | Timeout for LLM requests before falling back |
+| `LLM_COMMENTARY_DAILY_LIMIT` | `40` | Groq requests per day for commentary, leaving the rest for moderation and Ask; `0` = no limit |
+
+The client reads two variables at build time (see `client/.env.example`). Leave
+them unset locally to use the Vite proxy:
+
+| Variable | Example |
+| --- | --- |
+| `VITE_API_URL` | `https://<your-backend>.onrender.com/api` |
+| `VITE_WS_URL` | `wss://<your-backend>.onrender.com/ws` |
 
 ---
 
@@ -254,42 +276,147 @@ Configure these in `server/.env` (see `server/.env.example`):
 
 - **Endpoint:** `WS /ws?matchId=<id>&since=<seq>`
 - **Replay:** Sends all missed balls in the current cycle in ascending `seq`
-  order (`replayed: true`), followed by `{ "type": "caught_up", "matchId", "seq" }`.
+  order (`replayed: true`), followed by
+  `{ "type": "caught_up", "matchId", "seq", "cycleStartSeq" }`.
 - **Live Events:** Streams `{ "type": "ball", "seq", "ball" }`, plus `chat`,
-  `innings_break`, `innings_summary`, and `match_result` events.
+  `commentary`, `over_settled`, `innings_break`, `innings_summary`, and
+  `match_result` events.
+
+---
+
+## Testing
+
+The suites create and delete data, so use a **local** test database. The suites
+that write to the database directly refuse to start when `DATABASE_URL` is not
+local.
+
+```powershell
+cd server
+$env:DATABASE_URL = "postgresql://postgres:postgres@localhost:5432/krikbuzz_test?schema=public"
+npx prisma migrate deploy
+npm run prisma:seed
+npm test
+```
+
+`npm test` starts the API on port 4000 (which must be free) with Groq turned off
+and the simulator at 3 seconds, runs every suite, and prints a summary. It takes
+about two minutes. For a longer load test, set `$env:LOAD_MS = "240000"` first.
+
+### Results (26 December 2026)
+
+Run on one Windows machine with Node 24 and a local PostgreSQL 18:
+
+| Suite | Covers | Checks |
+| --- | --- | --- |
+| `test-api.ps1` | Health, signup, login, roles, validation | 27 passed |
+| `verify-db.js` | Schema, constraints, cascades | 23 passed |
+| `verify-scoring.js` | Extras, wickets, overs, strike, stored score = calculated score | 27 passed |
+| `verify-simulator.js` | Innings, target, result, new cycle, duplicate instances | 22 passed |
+| `verify-pred-chat.js` | Predictions, locking, points, chat, rate limit | 21 passed |
+| `verify-ai.js` | Commentary, Ask, summaries without Groq | 17 passed |
+| `verify-innings.js` | Innings kept separate | 12 passed |
+| `verify-commentary.js` | Commentary grounding and repeats, Groq stubbed | 19 passed |
+| `verify-resilience.js` | Slow clients, database outage, AI outage | 13 passed |
+| `verify-regressions.js` | Prediction cycles, chat over WebSocket, dropped clients, AI number checks, restarts during breaks | 36 passed |
+| `load-ws.js` | 50 clients, see below | 14 passed |
+| `verify-catalogue.js` | Simulated match catalogue | 30 passed |
+| **Total** | | **261 passed** |
+
+**50-client WebSocket test** (4 minutes, plus one replaying and one stalled
+client):
+
+| Measure | Target | Result |
+| --- | --- | --- |
+| Ball delivery, saved to received | under 1 second | 27 ms average, 84 ms maximum over 3,330 deliveries |
+| Interval between balls during play | 3 seconds | 3,008 ms average |
+| 10 clients cut off for 7 seconds | recover every missed ball | all 10, in order, no duplicates |
+| Received balls compared with PostgreSQL | no gaps | no gaps |
+
+Server and clients ran on the same machine, so these times do not include
+internet latency. A separate 4-minute run with 3-over innings, which crossed two
+match restarts, also passed (44 ms maximum).
+
+**Checked in a browser:** signup, live scoreboard, prediction and its points,
+chat, a blocked message, Ask, and reconnecting after a server restart.
+
+**Not tested:** live Groq moderation, refusals and summaries (the key's daily
+quota was used up), the load test against the deployed server, and the three
+bonus features marked "not retested" above.
 
 ---
 
 ## Deployment
 
-### Production Build
+The app runs as a static frontend on Vercel, a Node service on Render and a
+PostgreSQL database on Supabase. Deploy the backend first.
 
-1. **Frontend:** Build the static PWA bundle from `client/`:
-   ```powershell
-   cd client
-   npm run build
-   ```
-   Serve `client/dist/` behind a CDN or static host (HTTPS is required for full
-   PWA installability, service workers, and browser notifications).
+### 1. Database (Supabase)
 
-2. **Backend:** Run from `server/` with production environment variables:
-   ```powershell
-   cd server
-   npx prisma migrate deploy
-   npm run prisma:seed
-   node src/index.js
-   ```
+Create a project and copy its connection string for `DATABASE_URL`. Migrations
+need a direct or session-mode connection, not the transaction pooler.
 
-### Production Checklist
+### 2. Backend (Render web service)
 
-- Set `NODE_ENV=production` and a strong, random `JWT_SECRET` (the server
-  refuses to boot in production with the development secret).
-- Point `CLIENT_ORIGIN` to the deployed frontend URL.
-- Configure `DATABASE_URL` with a managed PostgreSQL instance.
-- Terminate TLS at your reverse proxy / load balancer and enable WebSocket
-  upgrade forwarding for `/ws`.
-- Optional: set `LLM_PROVIDER=groq` and `LLM_API_KEY` to enable live Groq
-  generation (otherwise deterministic fallbacks are used automatically).
+| Setting | Value |
+| --- | --- |
+| Root directory | `server` |
+| Build command | `npm install && npx prisma generate && npx prisma migrate deploy` |
+| Start command | `npm start` |
+| Health check path | `/api/health` |
+
+Set `NODE_ENV=production`, `DATABASE_URL`, a long random `JWT_SECRET` (the
+server refuses to start without one) and `CLIENT_ORIGIN` (the Vercel URL). For
+Groq, also set `LLM_PROVIDER=groq`, `LLM_API_KEY` and `LLM_MODEL`.
+
+Run `npm run prisma:seed` once against the new database to create the teams, the
+demo match and the admin account.
+
+**Updating an existing deployment:** the `20261226120000_prediction_cycle`
+migration must run before the new server starts. With the build command above
+this happens on deploy; otherwise run `npx prisma migrate deploy` first.
+
+### 3. Frontend (Vercel)
+
+Set the root directory to `client`, choose the Vite preset, and set
+`VITE_API_URL` and `VITE_WS_URL`. They are read at build time, so redeploy after
+changing them. `client/vercel.json` makes direct links such as `/matches/demo`
+work.
+
+### 4. Check it
+
+- `https://<your-backend>.onrender.com/api/health` returns `{"status":"ok"}`.
+- The demo match page shows **Live** and a new ball about every 3 seconds.
+- Refreshing `/matches/demo` does not return a 404.
+
+---
+
+## Known Limitations
+
+- **Breaks in play:** no balls are bowled for about 10 seconds between innings and
+  30 seconds between matches, so "a ball every 3 seconds" holds only during play.
+- **Free hosting sleeps:** on Render's free plan an idle backend stops, and the
+  simulator with it. The first visit then takes several seconds, and play
+  continues from where it stopped.
+- **Groq quota:** the free key used here allows 100 requests a day. When it runs
+  out, commentary, Ask and summaries use stored data, but chat is checked only by
+  the word filter, so abuse without a listed word gets through.
+- **AI checks cover numbers, not meaning:** an Ask answer cannot contain a number
+  that is missing from the match data, but it could attach a real number to the
+  wrong player.
+- **Predictions:** the API accepts any over that has not started, not only the next
+  one. An over cut short by the end of an innings is never settled. A prediction
+  sent at the exact moment an over starts can slip past the lock.
+- **Database failure mid-ball:** if the database fails after a ball is saved but
+  before the simulator's position is, that ball is not broadcast live (clients get
+  it when they reconnect) and its position in the over is bowled again.
+- **Admin balls on `demo`:** a ball added by hand takes a place in the current over
+  without moving the simulator on, so that over can have an extra delivery.
+- **One server instance:** WebSocket rooms and rate limits are kept in memory.
+- **Default admin password:** `admin@krikbuzz.local` / `admin123` is public in this
+  README. Change it in any real deployment.
+- **Simulated matches:** apart from `demo`, the matches, tables and results in the
+  match centre are generated in the browser and labelled as simulated.
+- **Notifications** need the page to be open; there is no server push.
 
 ---
 
@@ -299,14 +426,17 @@ Configure these in `server/.env` (see `server/.env.example`):
 
 - **Ball Commentary:** Asynchronous generation per delivery (`ai.service.js`),
   strictly grounded in ball metadata (batsman, bowler, runs, extras, line,
-  length, shot). Never blocks scoring; falls back to deterministic templates
-  when `LLM_API_KEY` is unset or the provider times out.
+  length, movement, shot). Each model line is checked against that metadata and
+  recent lines; unsupported or repeated ones are replaced with a line composed
+  from the stored facts (`commentary.js`). The same composer is used when
+  `LLM_API_KEY` is unset, rate-limited or timing out. Never blocks scoring.
+  Check with `node scripts/verify-commentary.js` in `server/` (no DB needed).
 - **Ask the Match:** Grounded Q&A (`POST /api/matches/:id/ask`) over live
-  PostgreSQL scorecard and player stats. Refuses out-of-scope questions rather
-  than guessing.
+  PostgreSQL scorecard and player stats. Answers with a number that is not in that
+  data are discarded.
 - **Innings Summaries:** Computes top scorer, best bowler, and biggest over
   from stored balls; Groq optionally polishes the text and is accepted only if
-  it returns *exactly three* non-empty highlights.
+  it returns *exactly three* highlights with the same numbers and players.
 - **Chat Moderation:** Deterministic baseline abuse filter followed by optional
   Groq moderation (`POST /api/matches/:id/chat`).
 
@@ -315,9 +445,8 @@ Configure these in `server/.env` (see `server/.env.example`):
 - **Tools used:** Cursor AI coding assistant.
 - **How it was used:** Scaffolding Express/React modules, writing Prisma
   migrations, implementing the scoring rules engine and WebSocket hub,
-  authoring automated verification and load-test scripts (179 checks), and
-  drafting architecture/scaling documentation.
-- **Verification:** All generated code was verified against live PostgreSQL,
-  end-to-end API/WS/resilience test suites, and browser testing (including
-  offline emulation and live wicket alerts).
+  authoring automated verification and load-test scripts, and drafting
+  documentation.
+- **Verification:** Automated suites against a local PostgreSQL database, plus
+  browser checks. See [Testing](#testing) for results and what was not tested.
 

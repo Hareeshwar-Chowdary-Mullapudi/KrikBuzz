@@ -36,5 +36,8 @@ module.exports = {
     provider: clean(process.env.LLM_PROVIDER), // gemini | groq | openrouter
     apiKey: clean(process.env.LLM_API_KEY),
     model: clean(process.env.LLM_MODEL),
+    // Groq requests per day that ball commentary may use, so chat moderation
+    // and Ask keep their share of the quota. 0 = no limit.
+    commentaryDailyLimit: parseInt(process.env.LLM_COMMENTARY_DAILY_LIMIT || '40', 10),
   },
 };

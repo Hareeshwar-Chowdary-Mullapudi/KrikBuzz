@@ -11,6 +11,7 @@
  *
  * Run: node scripts/verify-innings.js
  */
+require('./local-db-only');
 process.env.SKIP_ENV_VALIDATION = '1';
 const path = require('path');
 const prisma = require('../src/config/prisma');

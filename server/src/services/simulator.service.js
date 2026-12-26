@@ -5,6 +5,7 @@ const ballService = require('./ball.service');
 const predictionService = require('./prediction.service');
 const aiService = require('./ai.service');
 const scoring = require('./scoring.service');
+const { metaFor, styleOf } = require('./delivery-meta');
 
 /**
  * Ball simulator — drives the always-live demo match (id: "demo").
@@ -74,86 +75,6 @@ function cycleScorecard(matchId, inningsNumber, state) {
 // ---------------------------------------------------------------------------
 // Delivery generation — every combination valid under scoring.validateDelivery
 // ---------------------------------------------------------------------------
-
-/**
- * Delivery/shot metadata for commentary (M6): line, length, movement, bounce
- * and shot — always CONSISTENT with the outcome, so the AI describes real
- * attributes instead of inventing them. Manual balls have no meta (null),
- * and commentary must then stay generic.
- */
-function metaFor(ball) {
-  if (ball.extraType === 'WIDE') {
-    return { line: pick(['down the leg side', 'wide outside off stump']), length: 'full' };
-  }
-  if (ball.extraType === 'NO_BALL') {
-    const meta = { length: 'overstepped the crease' };
-    if (ball.runs >= 4) meta.shot = ball.runs === 6 ? 'lofted over extra cover' : 'slashed past point';
-    else if (ball.runs > 0) meta.shot = 'worked into the leg side';
-    return meta;
-  }
-  if (ball.extraType === 'BYE' || ball.extraType === 'LEG_BYE') {
-    return {
-      length: pick(['good length', 'back of a length']),
-      movement: pick(['beats the bat', 'jags away late']),
-    };
-  }
-  if (ball.isWicket) {
-    switch (ball.wicketKind) {
-      case 'BOWLED':
-        return pick([
-          { length: 'yorker', movement: 'tails in late', shot: 'plays all around it' },
-          { length: 'good length', movement: 'seams back off the pitch', shot: 'plays across the line' },
-        ]);
-      case 'CAUGHT':
-        return pick([
-          { length: 'short', bounce: 'extra bounce', shot: 'top-edged pull' },
-          { line: 'wide outside off', length: 'full', shot: 'mistimed lofted drive' },
-          { length: 'good length', bounce: 'steeper than expected', shot: 'feathered through to the keeper' },
-        ]);
-      case 'LBW':
-        return { length: 'full', movement: 'swings back in', shot: 'trapped on the crease' };
-      case 'RUN_OUT':
-        return { shot: 'pushed straight to mid-off', note: 'direct hit' };
-      case 'STUMPED':
-        return { length: 'flighted', movement: 'drifts past the outside edge', shot: 'charges down the track' };
-      case 'HIT_WICKET':
-        return { length: 'short', shot: 'goes too deep in the crease' };
-      default:
-        return { length: 'good length' };
-    }
-  }
-  if (ball.runs === 6) {
-    return pick([
-      { length: 'full', line: 'on the stumps', shot: 'lofted straight down the ground' },
-      { length: 'short', shot: 'pulled over deep midwicket' },
-      { length: 'full', line: 'on leg stump', shot: 'swept over square leg' },
-    ]);
-  }
-  if (ball.runs === 4) {
-    return pick([
-      { line: 'full and wide outside off', shot: 'creamed through the covers' },
-      { length: 'short and wide', shot: 'cut fiercely behind point' },
-      { length: 'short', shot: 'pulled in front of square' },
-      { line: 'full on the pads', shot: 'flicked down to fine leg' },
-      { length: 'overpitched', shot: 'driven straight back past the bowler' },
-    ]);
-  }
-  if (ball.runs > 0) {
-    return pick([
-      { length: 'good length', shot: 'nudged into the leg side' },
-      { line: 'outside off', shot: 'pushed into the cover gap' },
-      { length: 'full', shot: 'driven down to long-off' },
-      { line: 'on the pads', shot: 'glanced off the hips' },
-    ]);
-  }
-  // Dot ball
-  return pick([
-    { length: 'good length', line: 'on off stump', shot: 'defended solidly' },
-    { length: 'good length', movement: 'shapes away late', shot: 'beaten on the outside edge' },
-    { line: 'wide outside off', shot: 'left alone watchfully' },
-    { length: 'back of a length', bounce: 'a touch extra', shot: 'fended back down the pitch' },
-  ]);
-}
 
 function buildOutcome(state) {
   const base = {
@@ -226,9 +147,15 @@ function buildOutcome(state) {
 }
 
 /** Generate a delivery plus the metadata commentary is allowed to describe. */
-function generateBall(state) {
+function generateBall(state, bowlerName) {
   const ball = buildOutcome(state);
-  return { ...ball, meta: metaFor(ball) };
+  // Stumpings belong to spinners: off a seamer it becomes a catch (or, on a
+  // wide, just the wide).
+  if (ball.wicketKind === 'STUMPED' && styleOf(bowlerName) === 'pace') {
+    if (ball.extraType === 'WIDE') Object.assign(ball, { isWicket: false, wicketKind: null });
+    else ball.wicketKind = 'CAUGHT';
+  }
+  return { ...ball, meta: metaFor(ball, bowlerName) };
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +211,8 @@ function inningsStartPatch(match, inningsNumber) {
   };
 }
 
+const margin = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+
 const inningsExhausted = (card) =>
   card.wickets >= WICKETS_PER_SIDE || card.legalBalls >= MAX_OVERS * 6;
 
@@ -322,6 +251,14 @@ function createSimulator(options = {}) {
     return prisma.simulatorState.update({ where: { matchId }, data: patch });
   }
 
+  /** Match row and simulator state change together, or not at all. */
+  function saveTransition(matchData, statePatch) {
+    return prisma.$transaction([
+      prisma.match.update({ where: { id: matchId }, data: matchData }),
+      prisma.simulatorState.update({ where: { matchId }, data: statePatch }),
+    ]);
+  }
+
   /** Claim the DB lease so no second instance can drive this match. */
   async function claim() {
     const staleBefore = new Date(Date.now() - staleMs);
@@ -356,36 +293,36 @@ function createSimulator(options = {}) {
 
   /** Begin a fresh demo cycle — balls are kept, seq keeps climbing. */
   async function startNewCycle(hub, match, state) {
+    // The newest stored ball, which can be an admin ball after lastSeq.
+    const lastSeq = (await ballService.getLatestBall(matchId))?.seq ?? 0;
     const patch = {
       ...inningsStartPatch(match, 1),
       status: 'RUNNING',
       cycle: state.cycle + 1,
-      cycleStartSeq: state.lastSeq, // everything after this belongs to the new cycle
+      cycleStartSeq: lastSeq, // everything after this belongs to the new cycle
       target: null,
       startedAt: new Date(),
     };
-    await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE', result: null } });
-    await saveState(patch);
-    console.log(`[simulator] match "${matchId}" cycle ${patch.cycle} started (seq continues from ${state.lastSeq})`);
+    await saveTransition({ status: 'LIVE', result: null }, patch);
+    console.log(`[simulator] match "${matchId}" cycle ${patch.cycle} started (seq continues from ${lastSeq})`);
   }
 
   async function finishMatch(hub, match, state, chaseCard) {
     const target = state.target;
     let result;
     if (chaseCard.runs >= target) {
-      result = `${match.teamB.name} won by ${WICKETS_PER_SIDE - chaseCard.wickets} wickets`;
+      result = `${match.teamB.name} won by ${margin(WICKETS_PER_SIDE - chaseCard.wickets, 'wicket')}`;
     } else if (chaseCard.runs === target - 1) {
       result = 'Match tied';
     } else {
-      result = `${match.teamA.name} won by ${target - 1 - chaseCard.runs} runs`;
+      result = `${match.teamA.name} won by ${margin(target - 1 - chaseCard.runs, 'run')}`;
     }
 
     // Both innings' final figures, so clients can show the completed
     // scoreboard without a refetch.
     const firstCard = await cycleScorecard(matchId, 1, state);
 
-    await prisma.match.update({ where: { id: matchId }, data: { status: 'COMPLETED', result } });
-    await saveState({ status: 'PAUSED' }); // PAUSED blocks tick() — no balls after completion
+    await saveTransition({ status: 'COMPLETED', result }, { status: 'PAUSED' }); // PAUSED blocks tick() — no balls after completion
     hub.broadcastEvent(matchId, {
       type: 'match_result',
       result,
@@ -411,8 +348,7 @@ function createSimulator(options = {}) {
 
   async function endFirstInnings(hub, match, state, card) {
     const target = card.runs + 1;
-    await prisma.match.update({ where: { id: matchId }, data: { status: 'INNINGS_BREAK' } });
-    await saveState({ status: 'PAUSED', target });
+    await saveTransition({ status: 'INNINGS_BREAK' }, { status: 'PAUSED', target });
     hub.broadcastEvent(matchId, {
       type: 'innings_break',
       target,
@@ -426,8 +362,7 @@ function createSimulator(options = {}) {
     schedule(async () => {
       const fresh = await ensureState();
       if (fresh.ownerId && fresh.ownerId !== ownerId) return;
-      await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
-      await saveState({ ...inningsStartPatch(match, 2), status: 'RUNNING' });
+      await saveTransition({ status: 'LIVE' }, { ...inningsStartPatch(match, 2), status: 'RUNNING' });
     }, inningsBreakMs);
   }
 
@@ -439,7 +374,8 @@ function createSimulator(options = {}) {
       if (state.status !== 'RUNNING' || state.ownerId !== ownerId) return;
 
       // 1. Generate -> 2. SAVE -> 3. advance -> 4. broadcast (never before save)
-      const ballData = generateBall(state);
+      const bowler = bowlingXi(match, state.currentInnings).find((p) => p.id === state.bowlerId);
+      const ballData = generateBall(state, bowler?.name);
       const ball = await ballService.recordBall(matchId, ballData);
 
       const card = await cycleScorecard(matchId, state.currentInnings, state);
@@ -491,33 +427,30 @@ function createSimulator(options = {}) {
       return false;
     }
 
-    const state = await ensureState();
-    if (state.status !== 'PAUSED') {
-      // Fresh boot or clean resume: mark RUNNING. If the match has no balls
-      // yet in this cycle, initialize positions for innings 1.
-      const match = await loadMatchContext(matchId);
-      const needsInit = !state.strikerId || state.currentInnings == null;
+    // Resume from the match status. The simulator status cannot be used: a
+    // clean stop during a break overwrites PAUSED with STOPPED, and playing on
+    // from there would add balls to an innings that has already ended.
+    const [match, state] = await Promise.all([loadMatchContext(matchId), ensureState()]);
+    if (match.status === 'INNINGS_BREAK') {
+      const target = (await cycleScorecard(matchId, 1, state)).runs + 1;
+      console.log(`[simulator] recovering innings break — starting innings 2 (target ${target})`);
+      await saveTransition({ status: 'LIVE' }, { ...inningsStartPatch(match, 2), status: 'RUNNING', target });
+    } else if (match.status === 'COMPLETED') {
+      console.log('[simulator] recovering completed match — starting new cycle');
+      await startNewCycle(hub, match, state);
+    } else {
       await saveState({
         status: 'RUNNING',
         startedAt: state.startedAt ?? new Date(),
-        ...(needsInit ? inningsStartPatch(match, 1) : {}),
+        ...(state.strikerId ? {} : inningsStartPatch(match, 1)), // first ever start
       });
-      if (state.status === 'STOPPED') {
-        console.log(`[simulator] resuming match "${matchId}" from seq ${state.lastSeq} (cycle ${state.cycle}, innings ${state.currentInnings}, over ${state.currentOver}.${state.currentBall})`);
-      }
-    } else {
-      // PAUSED means we stopped mid-break — the resume timers died with the
-      // previous process, so rebuild the transition from persisted state.
-      const match = await loadMatchContext(matchId);
-      if (match.status === 'INNINGS_BREAK') {
-        console.log(`[simulator] recovering innings break — starting innings 2 (target ${state.target})`);
-        await prisma.match.update({ where: { id: matchId }, data: { status: 'LIVE' } });
-        await saveState({ ...inningsStartPatch(match, 2), status: 'RUNNING' });
-      } else if (match.status === 'COMPLETED') {
-        console.log('[simulator] recovering completed match — starting new cycle');
-        await startNewCycle(hub, match, state);
-      } else {
-        await saveState({ status: 'RUNNING' });
+      console.log(`[simulator] resuming match "${matchId}" from seq ${state.lastSeq} (cycle ${state.cycle}, innings ${state.currentInnings}, over ${state.currentOver}.${state.currentBall})`);
+      // Stopped after the last ball of an innings but before the transition.
+      const card = await cycleScorecard(matchId, state.currentInnings, state);
+      if (state.currentInnings === 1 && inningsExhausted(card)) {
+        await endFirstInnings(hub, match, state, card);
+      } else if (state.currentInnings === 2 && (card.runs >= state.target || inningsExhausted(card))) {
+        await finishMatch(hub, match, state, card);
       }
     }
 
@@ -561,4 +494,4 @@ async function stop() {
   if (defaultSimulator) await defaultSimulator.stop();
 }
 
-module.exports = { start, stop, createSimulator };
+module.exports = { start, stop, createSimulator, generateBall };

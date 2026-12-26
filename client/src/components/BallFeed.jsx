@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { ballLabel, overLabel } from '../lib/format'
+import { ballLabel, overLabel, overSummary } from '../lib/format'
 
 const OVERS_SHOWN = 8
 
@@ -24,7 +24,7 @@ function BallRow({ ball }) {
         <p className="truncate text-zinc-200">
           <span className="text-zinc-500">{overLabel(ball)}</span> {ball.bowler} to {ball.batsman}
           {ball.isWicket
-            ? ` — OUT (${ball.wicketKind?.toLowerCase()})`
+            ? ` — OUT (${ball.wicketKind?.toLowerCase().replace(/_/g, ' ')})`
             : ball.runs > 0
               ? `, ${ball.runs} run${ball.runs > 1 ? 's' : ''}`
               : ball.extraType === 'WIDE'
@@ -37,7 +37,7 @@ function BallRow({ ball }) {
                       ? `, ${ball.extras} bye${ball.extras > 1 ? 's' : ''}`
                       : ', no run'}
         </p>
-        {ball.commentary && <p className="text-xs text-zinc-500">{ball.commentary}</p>}
+        {ball.commentary && <p className="text-xs leading-relaxed text-zinc-400">{ball.commentary}</p>}
       </div>
     </li>
   )
@@ -45,11 +45,11 @@ function BallRow({ ball }) {
 
 /**
  * Ball-by-ball feed grouped by over — NEWEST over first, deliveries within
- * each over in chronological order. Every over ends with a summary line
- * (ball sequence + runs/wickets). Only the current innings is shown.
+ * each over newest first. An over in progress shows its ball sequence; once
+ * complete (or the innings ends mid-over) it gets a summary and the score. Only the current innings is shown.
  * Auto-scrolls back to the top (newest over) unless the user scrolled down.
  */
-export default function BallFeed({ balls }) {
+export default function BallFeed({ balls, matchEnded = false }) {
   const scrollRef = useRef(null)
   const stickToTop = useRef(true)
 
@@ -110,8 +110,6 @@ export default function BallFeed({ balls }) {
         aria-live="polite"
       >
         {visibleOvers.map((group, gi) => {
-          const overRuns = group.balls.reduce((sum, b) => sum + b.runs + b.extras, 0)
-          const overWickets = group.balls.filter((b) => b.isWicket).length
           const sequence = group.balls.map((b) => ballLabel(b)).join(' · ')
           const legal = group.balls.filter((b) => b.isLegal).length
           const end = group.balls[group.balls.length - 1].cum
@@ -126,20 +124,23 @@ export default function BallFeed({ balls }) {
                   {group.over - 1}.1 – {group.over - 1}.{Math.max(legal, 1)} deliveries
                 </span>
               </div>
-              {/* Over summary on top: sequence, outcome, score at end of over */}
+              {/* Score and summary appear only once the over has ended */}
               <p className="mb-2 rounded-md bg-zinc-900/70 px-2 py-1.5 text-xs">
                 <span className="font-medium tracking-wide text-zinc-300">{sequence}</span>
-                <span className="text-zinc-500">
-                  {' — '}
-                  {overRuns} run{overRuns === 1 ? '' : 's'}
-                  {overWickets > 0 && `, ${overWickets} wicket${overWickets === 1 ? '' : 's'}`}
-                  {' · '}
-                  <span className="font-semibold text-emerald-300">
-                    {end.runs}/{end.wickets}
-                  </span>{' '}
-                  after {endOvers} ov
-                  {legal === 6 ? '' : ' (in progress)'}
-                </span>
+                {legal >= 6 || (gi === 0 && (matchEnded || end.wickets >= 10)) ? (
+                  <>
+                    <span className="text-zinc-500">
+                      {' · '}
+                      <span className="font-semibold text-emerald-300">
+                        {end.runs}/{end.wickets}
+                      </span>{' '}
+                      after {endOvers} ov
+                    </span>
+                    <span className="mt-1 block text-zinc-400">{overSummary(group.balls)}</span>
+                  </>
+                ) : (
+                  <span className="text-zinc-500"> · in progress</span>
+                )}
               </p>
               {/* Deliveries newest-first within the over */}
               <ul className="space-y-2">

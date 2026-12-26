@@ -14,7 +14,7 @@ function pointsFor(predicted, actual) {
  * One per fan per over; the backend locks an over the moment it starts.
  * The leaderboard refreshes live from `over_settled` socket events.
  */
-export default function PredictionsPanel({ matchId, balls, overSettled }) {
+export default function PredictionsPanel({ matchId, balls, overSettled, maxOvers = 20 }) {
   const { user } = useAuth()
   const [mine, setMine] = useState({}) // "innings:over" -> bucket
   const [submitting, setSubmitting] = useState(false)
@@ -26,8 +26,17 @@ export default function PredictionsPanel({ matchId, balls, overSettled }) {
   const latest = balls[balls.length - 1]
   const target = useMemo(() => {
     if (!latest) return null
-    return { innings: latest.inningsNumber, over: latest.overNumber + 1 }
-  }, [latest])
+    if (latest.overNumber < maxOvers) return { innings: latest.inningsNumber, over: latest.overNumber + 1 }
+    // Last over of an innings: next comes the chase, or nothing.
+    return latest.inningsNumber === 1 ? { innings: 2, over: 1 } : null
+  }, [latest, maxOvers])
+
+  // Back to innings 1 means a new demo cycle: earlier picks no longer apply.
+  const [seenInnings, setSeenInnings] = useState(null)
+  if (latest && latest.inningsNumber !== seenInnings) {
+    if (latest.inningsNumber < seenInnings) setMine({})
+    setSeenInnings(latest.inningsNumber)
+  }
 
   const targetKey = target ? `${target.innings}:${target.over}` : null
   const myPick = targetKey ? mine[targetKey] : null
@@ -83,7 +92,7 @@ export default function PredictionsPanel({ matchId, balls, overSettled }) {
         target ? (
           <div className="mt-3">
             <p className="text-xs text-zinc-500">
-              Over {target.over} runs? Locks as soon as the over starts.
+              {target.innings === 2 && latest.inningsNumber === 1 ? 'Chase, over' : 'Over'} {target.over} runs? Locks as soon as the over starts.
             </p>
             <div className="mt-2 grid grid-cols-3 gap-2">
               {BUCKETS.map((b) => (
@@ -113,7 +122,7 @@ export default function PredictionsPanel({ matchId, balls, overSettled }) {
           </div>
         ) : (
           <p className="mt-2 text-xs text-zinc-500">
-            Predictions open once the innings begins.
+            {latest ? 'This is the last over of the match.' : 'Predictions open once the innings begins.'}
           </p>
         )
       ) : (

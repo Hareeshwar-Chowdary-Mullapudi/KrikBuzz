@@ -25,9 +25,10 @@ export default function MatchPage() {
   // Last scorecard snapshot from the API — shown until the socket feed
   // arrives (and all that's available when offline).
   const [snapshot, setSnapshot] = useState(null)
-  const { status, balls, chat, overSettled, inningsBreak, matchResult, inningsSummary, liveSeq } =
+  const { status, balls, chat, overSettled, inningsBreak, matchResult, inningsSummary, liveSeq, reconnects } =
     useMatchSocket(id)
 
+  // Also after a reconnect: the innings break or result may have been missed.
   useEffect(() => {
     api
       .getMatch(id)
@@ -50,10 +51,14 @@ export default function MatchPage() {
             innings1: one.scorecard,
             chase: two.scorecard,
           })
+        } else {
+          setCompletedView(null)
         }
       })
-      .catch((err) => setError(err.message))
-  }, [id])
+      .catch((err) => {
+        if (reconnects === 0) setError(err.message)
+      })
+  }, [id, reconnects])
 
   // Only a genuinely live ball (never replayed history) means a new cycle
   // has begun — that's when the restored completed view goes away.
@@ -94,8 +99,8 @@ export default function MatchPage() {
         </Link>
       </div>
       <InningsSummary summary={inningsSummary} />
-      <PredictionsPanel matchId={id} balls={balls} overSettled={overSettled} />
-      <BallFeed balls={balls} />
+      <PredictionsPanel matchId={id} balls={balls} overSettled={overSettled} maxOvers={maxOvers} />
+      <BallFeed balls={balls} matchEnded={Boolean(matchResult ?? completedView)} />
       <AskPanel matchId={id} />
       <ChatPanel matchId={id} messages={chat} />
     </div>
